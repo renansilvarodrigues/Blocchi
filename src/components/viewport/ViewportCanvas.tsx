@@ -21,6 +21,12 @@ import {
 } from '../../ldraw/proceduralBricks';
 import { loadUnifiedBrick } from '../../ldraw/ldrawLoaderHelper';
 import { getPartDefinitionOrFallback } from '../../ldraw/partsCatalogService';
+import {
+  ensurePartConnectors,
+  findBestSnap,
+  getConnectorColor,
+} from '../../ldraw/connectorRegistry';
+import type { SnapResult } from '../../ldraw/connectorRegistry';
 
 interface ViewportCanvasProps {
   bricks: PlacedBrick[];
@@ -104,9 +110,50 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const placementStartTimeRef = useRef<number>(0);
   const placementStartPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
 
-  const ghostRotYRef = useRef<number>(0);
+  const ghostRotationRef = useRef<[number, number, number]>([0, 0, 0]);
   const ghostPositionRef = useRef<[number, number, number]>([0, 0, 0]);
   const ghostVisibleRef = useRef<boolean>(false);
+
+  const snapIndicatorGroupRef = useRef<THREE.Group | null>(null);
+  const snapIndicatorRingRef = useRef<THREE.Mesh | null>(null);
+  const snapIndicatorDotRef = useRef<THREE.Mesh | null>(null);
+
+  const updateSnapIndicator = useCallback((snap: SnapResult | null) => {
+    const group = snapIndicatorGroupRef.current;
+    if (!group) return;
+
+    if (!snap) {
+      group.visible = false;
+      return;
+    }
+
+    const normal = snap.targetWorldNormal.clone();
+    if (normal.lengthSq() < 1e-6) {
+      normal.set(0, 1, 0);
+    } else {
+      normal.normalize();
+    }
+
+    group.position.copy(snap.targetWorldPosition).addScaledVector(normal, 0.003);
+    group.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
+    group.visible = true;
+
+    const color =
+      snap.kind === 'connector' && snap.sourceConnector
+        ? getConnectorColor(snap.sourceConnector.kind)
+        : snap.kind === 'support'
+          ? 0x34d399
+          : 0x71717a;
+
+    const ringMaterial = snapIndicatorRingRef.current?.material;
+    if (ringMaterial instanceof THREE.MeshBasicMaterial) {
+      ringMaterial.color.setHex(color);
+    }
+    const dotMaterial = snapIndicatorDotRef.current?.material;
+    if (dotMaterial instanceof THREE.MeshBasicMaterial) {
+      dotMaterial.color.setHex(color);
+    }
+  }, []);
 
   const selectedBrickIdRef = useRef<string | null>(selectedBrickId);
   const selectedBrickIdsRef = useRef<string[]>(selectedBrickIds);
@@ -212,6 +259,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     // Identificação do losango central amarelo ('XYZ') para Reposicionamento Livre (Free Move)
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     transformControls.addEventListener('dragging-changed', (event: any) => {
+      updateSnapIndicator(null);
+
       // 1. Interação com o Losango Central Amarelo (origem XYZ) do Gizmo
       if (
         event.value &&
@@ -303,21 +352,53 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       }
     });
 
-    // Snapping oficial rigoroso LDraw em tempo real com correção para o eixo Y
+    // Snapping em tempo real: conectores semânticos (avançado) ou grade legada
     transformControls.addEventListener('objectChange', () => {
       const obj = transformControls.object;
       if (!obj || !selectedBrickIdRef.current) return;
 
-      const isYAxisDrag =
-        currentDragAxisRef.current === 'Y' || transformControls.axis === 'Y';
+      const currentBrick = bricksRef.current.find(
+        (b) => b.instanceId === selectedBrickIdRef.current
+      );
+      const partDef = currentBrick
+        ? getPartDefinitionOrFallback(currentBrick.partId)
+        : null;
+      const useAdvancedSnap =
+        settingsRef.current.studSnapping &&
+        settingsRef.current.advancedSnapping &&
+        transformControls.getMode() === 'translate' &&
+        Boolean(currentBrick);
 
-      if (settingsRef.current.studSnapping) {
-        const currentBrick = bricksRef.current.find(
-          (b) => b.instanceId === selectedBrickIdRef.current
-        );
-        const partDef = currentBrick
-          ? getPartDefinitionOrFallback(currentBrick.partId)
-          : null;
+      let handledAdvancedSnap = false;
+
+      if (useAdvancedSnap && currentBrick) {
+        const snap = findBestSnap({
+          partId: currentBrick.partId,
+          position: [obj.position.x, obj.position.y, obj.position.z],
+          rotation: [obj.rotation.x, obj.rotation.y, obj.rotation.z],
+          bricks: bricksRef.current,
+          excludeBrickIds: selectedBrickIdsRef.current,
+          toleranceLDU: settingsRef.current.snapToleranceLDU,
+          allowSupport: true,
+          allowGround: false,
+          supportDistanceLDU: 12,
+        });
+
+        if (snap) {
+          obj.position.set(snap.position.x, snap.position.y, snap.position.z);
+          obj.rotation.set(snap.rotation.x, snap.rotation.y, snap.rotation.z);
+          updateSnapIndicator(snap);
+          handledAdvancedSnap = true;
+        } else {
+          updateSnapIndicator(null);
+        }
+      } else {
+        updateSnapIndicator(null);
+      }
+
+      if (!handledAdvancedSnap && settingsRef.current.studSnapping) {
+        const isYAxisDrag =
+          currentDragAxisRef.current === 'Y' || transformControls.axis === 'Y';
 
         if (isYAxisDrag) {
           // Desprendimento imediato do eixo Y
@@ -471,6 +552,37 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     scene.add(selectionBoxesGroup);
     selectionBoxesGroupRef.current = selectionBoxesGroup;
 
+    // 10. Indicador visual do Snap Avançado (anel orientado pela normal do conector)
+    const snapIndicatorGroup = new THREE.Group();
+    snapIndicatorGroup.name = 'advanced_snap_indicator';
+    snapIndicatorGroup.visible = false;
+
+    const ringMaterial = new THREE.MeshBasicMaterial({
+      color: 0xf59e0b,
+      transparent: true,
+      opacity: 0.95,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.13, 0.022, 8, 32), ringMaterial);
+    ring.renderOrder = 1000;
+
+    const dotMaterial = new THREE.MeshBasicMaterial({
+      color: 0xf59e0b,
+      transparent: true,
+      opacity: 0.95,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const dot = new THREE.Mesh(new THREE.SphereGeometry(0.035, 12, 12), dotMaterial);
+    dot.renderOrder = 1001;
+
+    snapIndicatorGroup.add(ring, dot);
+    scene.add(snapIndicatorGroup);
+    snapIndicatorGroupRef.current = snapIndicatorGroup;
+    snapIndicatorRingRef.current = ring;
+    snapIndicatorDotRef.current = dot;
+
     // Hook de depuração restrito ao ambiente de desenvolvimento.
     if (import.meta.env.DEV) {
       (window as unknown as Record<string, unknown>).__blocchiDebug = {
@@ -495,6 +607,12 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         });
       }
 
+      const snapIndicator = snapIndicatorGroupRef.current;
+      if (snapIndicator?.visible) {
+        const pulse = 1 + Math.sin(performance.now() * 0.006) * 0.08;
+        snapIndicator.scale.setScalar(pulse);
+      }
+
       renderer.render(scene, camera);
     };
     animate();
@@ -511,6 +629,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     return () => {
       cancelAnimationFrame(animationFrameId);
       window.removeEventListener('resize', handleResize);
+      scene.remove(snapIndicatorGroup);
+      ring.geometry.dispose();
+      ringMaterial.dispose();
+      dot.geometry.dispose();
+      dotMaterial.dispose();
       transformControls.dispose();
       controls.dispose();
       renderer.dispose();
@@ -518,7 +641,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         renderer.domElement.parentElement.removeChild(renderer.domElement);
       }
     };
-  }, []);
+  }, [updateSnapIndicator]);
 
   // Configuração dos controles de mouse de acordo com o modo de seleção e inserção
   useEffect(() => {
@@ -727,6 +850,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     }
 
     if (!activePlacement) {
+      updateSnapIndicator(null);
       // Reexibir todas as peças normais quando o modo fantasma for encerrado
       if (group) {
         group.children.forEach((c) => {
@@ -735,6 +859,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       }
       return;
     }
+
+    void ensurePartConnectors(activePlacement.partDef.id);
 
     // Se for reposicionamento de peça existente, oculta temporariamente a peça original para não colidir consigo mesma
     if (activePlacement.mode === 'reposition' && activePlacement.repositionBrickId && group) {
@@ -786,9 +912,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     placeholder.name = 'placement_ghost_brick';
 
     // Iniciar rotação igual à original (se houver)
-    const initRotY = activePlacement.initialRotation ? activePlacement.initialRotation[1] : 0;
-    ghostRotYRef.current = initRotY;
-    placeholder.rotation.set(0, initRotY, 0);
+    const initRotation: [number, number, number] = activePlacement.initialRotation ?? [0, 0, 0];
+    ghostRotationRef.current = [...initRotation];
+    placeholder.rotation.set(...initRotation);
 
     // Posição inicial: se reposicionando, inicia na posição original da peça
     if (activePlacement.mode === 'reposition' && activePlacement.originalPosition) {
@@ -810,7 +936,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       .then((realGhost) => {
         if (isCancelled || !sceneRef.current) return;
         applyGhostStyle(realGhost);
-        realGhost.rotation.set(0, ghostRotYRef.current, 0);
+        realGhost.rotation.set(...ghostRotationRef.current);
         realGhost.position.set(...ghostPositionRef.current);
         realGhost.visible = ghostVisibleRef.current;
 
@@ -831,9 +957,10 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     // Atalhos durante o modo fantasma: R (girar 90°) e Esc (cancelar)
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'r' || e.key === 'R') {
-        ghostRotYRef.current = (ghostRotYRef.current + Math.PI / 2) % (Math.PI * 2);
+        const [rx, ry, rz] = ghostRotationRef.current;
+        ghostRotationRef.current = [rx, (ry + Math.PI / 2) % (Math.PI * 2), rz];
         if (ghostMeshRef.current) {
-          ghostMeshRef.current.rotation.set(0, ghostRotYRef.current, 0);
+          ghostMeshRef.current.rotation.set(...ghostRotationRef.current);
         }
       } else if (e.key === 'Escape') {
         onCancelPlacementRef.current();
@@ -844,6 +971,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     return () => {
       isCancelled = true;
       ghostVisibleRef.current = false;
+      updateSnapIndicator(null);
       window.removeEventListener('keydown', handleKeyDown);
       if (ghostMeshRef.current) {
         scene.remove(ghostMeshRef.current);
@@ -855,7 +983,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         });
       }
     };
-  }, [activePlacement, engineMode]);
+  }, [activePlacement, engineMode, updateSnapIndicator]);
 
   // Captura do clique inicial
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -931,6 +1059,13 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       );
 
       let targetPos: [number, number, number] = [0, 0, 0];
+      let targetRotation: [number, number, number] = ghostRotationRef.current;
+      let snapResult: SnapResult | null = null;
+
+      const excludedIds = new Set<string>();
+      if (activePlacement.mode === 'reposition' && activePlacement.repositionBrickId) {
+        excludedIds.add(activePlacement.repositionBrickId);
+      }
 
       if (validMeshHit) {
         // Encontrou peça existente sob o cursor
@@ -950,17 +1085,45 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             ? hitDef.dimensions.heightPlates * PLATE_HEIGHT
             : BRICK_HEIGHT;
           const topSurfaceY = hitBrick.position[1] + hitHeight;
+          const tentative: [number, number, number] = [
+            validMeshHit.point.x,
+            topSurfaceY,
+            validMeshHit.point.z,
+          ];
 
           if (settingsRef.current.studSnapping) {
-            targetPos = snapToUnderlyingStuds(
-              [validMeshHit.point.x, topSurfaceY, validMeshHit.point.z],
-              activePlacement.partDef,
-              ghostRotYRef.current,
-              hitBrick,
-              hitDef || activePlacement.partDef
-            );
+            if (settingsRef.current.advancedSnapping) {
+              snapResult = findBestSnap({
+                partId: activePlacement.partDef.id,
+                position: tentative,
+                rotation: ghostRotationRef.current,
+                bricks: [hitBrick],
+                excludeBrickIds: excludedIds,
+                toleranceLDU: settingsRef.current.snapToleranceLDU,
+                supportBrickId: hitBrick.instanceId,
+                allowSupport: true,
+                allowGround: false,
+              });
+            }
+
+            if (snapResult) {
+              targetPos = [snapResult.position.x, snapResult.position.y, snapResult.position.z];
+              targetRotation = [
+                snapResult.rotation.x,
+                snapResult.rotation.y,
+                snapResult.rotation.z,
+              ];
+            } else {
+              targetPos = snapToUnderlyingStuds(
+                tentative,
+                activePlacement.partDef,
+                ghostRotationRef.current[1],
+                hitBrick,
+                hitDef || activePlacement.partDef
+              );
+            }
           } else {
-            targetPos = [validMeshHit.point.x, topSurfaceY, validMeshHit.point.z];
+            targetPos = tentative;
           }
         }
       } else {
@@ -970,24 +1133,50 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         const hasHit = raycaster.ray.intersectPlane(groundPlane, groundHit);
 
         if (hasHit) {
+          const tentative: [number, number, number] = [groundHit.x, 0, groundHit.z];
+
           if (settingsRef.current.studSnapping) {
-            const snapped = calculateLDrawStudSnap(
-              [groundHit.x, 0, groundHit.z],
-              activePlacement.partDef,
-              ghostRotYRef.current
-            );
-            targetPos = [snapped[0], 0, snapped[2]];
+            if (settingsRef.current.advancedSnapping) {
+              snapResult = findBestSnap({
+                partId: activePlacement.partDef.id,
+                position: tentative,
+                rotation: ghostRotationRef.current,
+                bricks: [],
+                excludeBrickIds: excludedIds,
+                toleranceLDU: settingsRef.current.snapToleranceLDU,
+                allowSupport: false,
+                allowGround: true,
+              });
+            }
+
+            if (snapResult) {
+              targetPos = [snapResult.position.x, snapResult.position.y, snapResult.position.z];
+              targetRotation = [
+                snapResult.rotation.x,
+                snapResult.rotation.y,
+                snapResult.rotation.z,
+              ];
+            } else {
+              const snapped = calculateLDrawStudSnap(
+                tentative,
+                activePlacement.partDef,
+                ghostRotationRef.current[1]
+              );
+              targetPos = [snapped[0], 0, snapped[2]];
+            }
           } else {
-            targetPos = [groundHit.x, 0, groundHit.z];
+            targetPos = tentative;
           }
         }
       }
 
+      updateSnapIndicator(snapResult);
       ghostMeshRef.current.position.set(...targetPos);
-      ghostMeshRef.current.rotation.set(0, ghostRotYRef.current, 0);
+      ghostMeshRef.current.rotation.set(...targetRotation);
       ghostMeshRef.current.visible = true;
       ghostVisibleRef.current = true;
       ghostPositionRef.current = targetPos;
+      ghostRotationRef.current = targetRotation;
       container.style.cursor = 'crosshair';
       return;
     }
@@ -1019,7 +1208,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         }
       }
 
-      onConfirmPlacement(ghostPositionRef.current, [0, ghostRotYRef.current, 0]);
+      onConfirmPlacement(ghostPositionRef.current, ghostRotationRef.current);
       return;
     }
 
@@ -1150,6 +1339,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
   // Esconder e mostrar ghost mesh ao sair/entrar no canvas
   const handlePointerLeave = () => {
+    updateSnapIndicator(null);
     if (ghostMeshRef.current && activePlacement?.mode !== 'reposition') {
       ghostMeshRef.current.visible = false;
     }

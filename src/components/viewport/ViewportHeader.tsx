@@ -7,6 +7,7 @@ import {
   CircleDot,
   Sun,
   Magnet,
+  Zap,
   RotateCcw
 } from 'lucide-react';
 import type { ViewportSettings } from '../../types/lego';
@@ -83,6 +84,38 @@ export const ViewportHeader: React.FC<ViewportHeaderProps> = ({
           <Magnet size={13} />
           <span className="text-[11px]">Snap</span>
         </button>
+
+        {/* Snap Avançado: conectores semânticos (studs, furos, pinos, hinges) */}
+        <button
+          onClick={() => onUpdateSettings({ advancedSnapping: !settings.advancedSnapping })}
+          disabled={!settings.studSnapping}
+          className={`flex items-center gap-1 px-2 py-1 rounded border transition-colors ${
+            settings.advancedSnapping && settings.studSnapping
+              ? 'bg-sky-500/20 border-sky-500/50 text-sky-300'
+              : 'bg-transparent border-transparent text-zinc-500 hover:bg-zinc-800 disabled:opacity-40 disabled:hover:bg-transparent'
+          }`}
+          title="Snap Avançado: alinha studs, anti-studs, furos Technic, pinos, barras e hinges"
+        >
+          <Zap size={13} />
+          <span className="text-[11px]">Smart</span>
+        </button>
+
+        <select
+          value={settings.snapToleranceLDU}
+          onChange={(event) =>
+            onUpdateSettings({ snapToleranceLDU: Number(event.target.value) })
+          }
+          disabled={!settings.studSnapping || !settings.advancedSnapping}
+          className="h-[22px] rounded border border-[#3f3f48] bg-[#1d1d22] px-1 text-[10px] text-zinc-300 outline-none disabled:opacity-40"
+          title="Tolerância de busca do Snap Avançado em LDU"
+        >
+          <option value={5}>5 LDU</option>
+          <option value={10}>10 LDU</option>
+          <option value={20}>20 LDU</option>
+          <option value={24}>24 LDU</option>
+          <option value={30}>30 LDU</option>
+          <option value={40}>40 LDU</option>
+        </select>
 
         <div className="h-3.5 w-px bg-zinc-700/60" />
 

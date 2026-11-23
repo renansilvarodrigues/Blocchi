@@ -93,6 +93,42 @@ export interface ConnectionPoint {
   radius?: number;
 }
 
+export type ConnectorKind =
+  | 'stud'
+  | 'anti_stud'
+  | 'duplo_stud'
+  | 'duplo_anti_stud'
+  | 'technic_hole'
+  | 'technic_pin'
+  | 'axle'
+  | 'bar'
+  | 'clip'
+  | 'hinge_socket'
+  | 'hinge_plug'
+  | 'generic_surface';
+
+export type ConnectorRole = 'plug' | 'socket' | 'axis' | 'surface';
+
+export type LegoSystemScale = 'system' | 'duplo';
+
+export interface PartConnector {
+  id: string;
+  kind: ConnectorKind;
+  role: ConnectorRole;
+  /** Posição local em LDU, eixo Y para cima, base da peça em Y = 0. */
+  localPosition: [number, number, number];
+  /** Normal local voltada para fora da peça. */
+  localNormal: [number, number, number];
+  /** Eixo de inserção/alinhamento local. */
+  localAxis: [number, number, number];
+  systemScale: LegoSystemScale;
+  source: 'extracted' | 'inferred';
+  priority: number;
+  radiusLDU?: number;
+  depthLDU?: number;
+  primitive?: string;
+}
+
 export interface LegoPartDefinition {
   id: string; // e.g. "3001"
   name: string; // "Brick 2 x 4"
@@ -143,4 +179,6 @@ export interface ViewportSettings {
   showOutlines: boolean;
   shadingMode: ShadingMode;
   studSnapping: boolean;
+  advancedSnapping: boolean;
+  snapToleranceLDU: number;
 }

@@ -24,6 +24,7 @@ import {
   getEffectiveStudDimensions,
   snapToUnderlyingStuds,
 } from './ldraw/proceduralBricks';
+import { ensurePartConnectorsForBricks, findBestSnap } from './ldraw/connectorRegistry';
 import { X, Copy, Download, Code } from 'lucide-react';
 
 export function App() {
@@ -66,7 +67,15 @@ export function App() {
     showOutlines: true,
     shadingMode: 'rendered',
     studSnapping: true,
+    advancedSnapping: true,
+    snapToleranceLDU: 24,
   });
+
+  // Pré-carrega conectores LDraw das peças em cena para o Snap Avançado.
+  useEffect(() => {
+    if (bricks.length === 0) return;
+    void ensurePartConnectorsForBricks(bricks);
+  }, [bricks]);
 
   // Função central para cometer alterações no estado com gravação no histórico
   const commitBricks = useCallback(
@@ -316,6 +325,7 @@ export function App() {
 
     commitBricks((prev) => {
       let updated = [...prev];
+      const selectedSet = new Set(selectedBrickIds);
 
       for (const curId of selectedBrickIds) {
         const current = updated.find((b) => b.instanceId === curId);
@@ -323,55 +333,87 @@ export function App() {
         const currentDef = getPartDefinitionOrFallback(current.partId);
         if (!currentDef) continue;
 
-        const currentDims = getEffectiveStudDimensions(currentDef, current.rotation[1]);
-        const curHalfW = (currentDims.effX * STUD_SPACING) / 2;
-        const curHalfL = (currentDims.effZ * STUD_SPACING) / 2;
+        let finalPos: [number, number, number] = current.position;
+        let finalRotation: [number, number, number] = current.rotation;
+        let usedAdvancedSnap = false;
 
-        let bestUnderlying: { brick: PlacedBrick; def: LegoPartDefinition; topY: number } | null =
-          null;
+        if (viewportSettings.advancedSnapping) {
+          const snap = findBestSnap({
+            partId: current.partId,
+            position: current.position,
+            rotation: current.rotation,
+            bricks: updated.filter((brick) => !selectedSet.has(brick.instanceId)),
+            excludeBrickIds: selectedSet,
+            toleranceLDU: Math.max(viewportSettings.snapToleranceLDU, 40),
+            allowSupport: true,
+            allowGround: true,
+            supportDistanceLDU: Number.POSITIVE_INFINITY,
+          });
 
-        for (const other of updated) {
-          if (other.instanceId === current.instanceId) continue;
-          const otherDef = getPartDefinitionOrFallback(other.partId);
-          if (!otherDef) continue;
-          const otherDims = getEffectiveStudDimensions(otherDef, other.rotation[1]);
-          const otherHalfW = (otherDims.effX * STUD_SPACING) / 2;
-          const otherHalfL = (otherDims.effZ * STUD_SPACING) / 2;
-          const otherHeight = otherDef.dimensions.heightPlates * PLATE_HEIGHT;
-          const topSurface = other.position[1] + otherHeight;
-
-          const overlapX =
-            Math.abs(current.position[0] - other.position[0]) < curHalfW + otherHalfW + 0.2;
-          const overlapZ =
-            Math.abs(current.position[2] - other.position[2]) < curHalfL + otherHalfL + 0.2;
-
-          if (overlapX && overlapZ && topSurface <= current.position[1] + 0.5) {
-            if (!bestUnderlying || topSurface > bestUnderlying.topY) {
-              bestUnderlying = { brick: other, def: otherDef, topY: topSurface };
-            }
+          if (snap) {
+            finalPos = [snap.position.x, snap.position.y, snap.position.z];
+            finalRotation = [snap.rotation.x, snap.rotation.y, snap.rotation.z];
+            usedAdvancedSnap = true;
           }
         }
 
-        let finalPos: [number, number, number];
-        if (bestUnderlying) {
-          finalPos = snapToUnderlyingStuds(
-            current.position,
-            currentDef,
-            current.rotation[1],
-            bestUnderlying.brick,
-            bestUnderlying.def
-          );
-        } else {
-          finalPos = calculateLDrawStudSnap(current.position, currentDef, current.rotation[1]);
-          finalPos[1] = 0;
+        if (!usedAdvancedSnap) {
+          const currentDims = getEffectiveStudDimensions(currentDef, current.rotation[1]);
+          const curHalfW = (currentDims.effX * STUD_SPACING) / 2;
+          const curHalfL = (currentDims.effZ * STUD_SPACING) / 2;
+
+          let bestUnderlying: { brick: PlacedBrick; def: LegoPartDefinition; topY: number } | null =
+            null;
+
+          for (const other of updated) {
+            if (other.instanceId === current.instanceId) continue;
+            const otherDef = getPartDefinitionOrFallback(other.partId);
+            if (!otherDef) continue;
+            const otherDims = getEffectiveStudDimensions(otherDef, other.rotation[1]);
+            const otherHalfW = (otherDims.effX * STUD_SPACING) / 2;
+            const otherHalfL = (otherDims.effZ * STUD_SPACING) / 2;
+            const otherHeight = otherDef.dimensions.heightPlates * PLATE_HEIGHT;
+            const topSurface = other.position[1] + otherHeight;
+
+            const overlapX =
+              Math.abs(current.position[0] - other.position[0]) < curHalfW + otherHalfW + 0.2;
+            const overlapZ =
+              Math.abs(current.position[2] - other.position[2]) < curHalfL + otherHalfL + 0.2;
+
+            if (overlapX && overlapZ && topSurface <= current.position[1] + 0.5) {
+              if (!bestUnderlying || topSurface > bestUnderlying.topY) {
+                bestUnderlying = { brick: other, def: otherDef, topY: topSurface };
+              }
+            }
+          }
+
+          if (bestUnderlying) {
+            finalPos = snapToUnderlyingStuds(
+              current.position,
+              currentDef,
+              current.rotation[1],
+              bestUnderlying.brick,
+              bestUnderlying.def
+            );
+          } else {
+            finalPos = calculateLDrawStudSnap(current.position, currentDef, current.rotation[1]);
+            finalPos[1] = 0;
+          }
         }
 
-        updated = updated.map((b) => (b.instanceId === curId ? { ...b, position: finalPos } : b));
+        updated = updated.map((b) =>
+          b.instanceId === curId ? { ...b, position: finalPos, rotation: finalRotation } : b
+        );
       }
 
       return updated;
     });
-  }, [selectedBrickIds, commitBricks]);
+  }, [
+    selectedBrickIds,
+    commitBricks,
+    viewportSettings.advancedSnapping,
+    viewportSettings.snapToleranceLDU,
+  ]);
 
   // Selecionar cor (aplica a todas as peças selecionadas)
   const handleSelectColor = (color: LDrawColor) => {
