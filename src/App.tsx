@@ -13,6 +13,7 @@ import type {
   LDrawColor,
   LegoPartDefinition,
   ActivePlacement,
+  ConnectModeState,
 } from './types/lego';
 import { getPartDefinitionOrFallback } from './ldraw/partsCatalogService';
 import { getLDrawColor } from './ldraw/colors';
@@ -46,6 +47,9 @@ export function App() {
 
   // Modo de Posicionamento Flutuante no Cursor (Inserção, Duplicação, Reposicionamento Livre - Estilo Bricklink Studio)
   const [activePlacement, setActivePlacement] = useState<ActivePlacement | null>(null);
+
+  // Modo Encaixar ponto-a-ponto (independente do Snap superior)
+  const [connectMode, setConnectMode] = useState<ConnectModeState | null>(null);
 
   const [activeSidebarTab, setActiveSidebarTab] = useState<'parts' | 'colors' | 'inspector'>('parts');
   const [activeWorkspace, setActiveWorkspace] = useState<string>('Montagem');
@@ -108,6 +112,13 @@ export function App() {
         return previous.length > 0 ? [previous[previous.length - 1].instanceId] : [];
       });
 
+      setConnectMode((prev) =>
+        prev?.sourceBrickId &&
+        !previous.some((brick) => brick.instanceId === prev.sourceBrickId)
+          ? null
+          : prev
+      );
+
       return newPast;
     });
   }, []);
@@ -129,6 +140,13 @@ export function App() {
         if (valid.length > 0) return valid;
         return next.length > 0 ? [next[next.length - 1].instanceId] : [];
       });
+
+      setConnectMode((prev) =>
+        prev?.sourceBrickId &&
+        !next.some((brick) => brick.instanceId === prev.sourceBrickId)
+          ? null
+          : prev
+      );
 
       return newFuture;
     });
@@ -236,6 +254,7 @@ export function App() {
   // Iniciar modo de inserção a partir do catálogo lateral (peça gruda no cursor)
   const handleStartPlacement = useCallback(
     (part: LegoPartDefinition) => {
+      setConnectMode(null);
       setActivePlacement({
         mode: 'insert',
         partDef: part,
@@ -256,6 +275,7 @@ export function App() {
 
     const targetDef = getPartDefinitionOrFallback(targetBrick.partId);
 
+    setConnectMode(null);
     setActivePlacement({
       mode: 'duplicate',
       partDef: targetDef,
@@ -268,6 +288,7 @@ export function App() {
   const handleStartReposition = useCallback((brick: PlacedBrick) => {
     const targetDef = getPartDefinitionOrFallback(brick.partId);
 
+    setConnectMode(null);
     setActivePlacement({
       mode: 'reposition',
       partDef: targetDef,
@@ -317,6 +338,68 @@ export function App() {
   // Cancelar modo de inserção / duplicação / reposicionamento
   const handleCancelPlacement = useCallback(() => {
     setActivePlacement(null);
+  }, []);
+
+  // Alternar o modo Encaixar ponto-a-ponto
+  const handleStartConnect = useCallback(() => {
+    setActivePlacement(null);
+    if (connectMode) {
+      setConnectMode(null);
+      return;
+    }
+
+    if (selectedBrick) {
+      setSelectedBrickIds([selectedBrick.instanceId]);
+      setConnectMode({
+        phase: 'pick-source',
+        sourceBrickId: selectedBrick.instanceId,
+      });
+    } else {
+      setConnectMode({ phase: 'pick-brick' });
+    }
+  }, [connectMode, selectedBrick]);
+
+  // Escolher a peça de origem quando não há seleção inicial
+  const handleSelectConnectBrick = useCallback((brickId: string) => {
+    setSelectedBrickIds([brickId]);
+    setConnectMode({ phase: 'pick-source', sourceBrickId: brickId });
+  }, []);
+
+  // Escolher o conector de origem; pré-carrega os conectores de destino
+  const handleSelectConnectSource = useCallback(
+    (brickId: string, connectorId: string) => {
+      setConnectMode({
+        phase: 'pick-target',
+        sourceBrickId: brickId,
+        sourceConnectorId: connectorId,
+      });
+      void ensurePartConnectorsForBricks(bricks);
+    },
+    [bricks]
+  );
+
+  // Confirmar o encaixe exato calculado pelo viewport
+  const handleConfirmConnect = useCallback(
+    (
+      sourceBrickId: string,
+      position: [number, number, number],
+      rotation: [number, number, number]
+    ) => {
+      commitBricks((prev) =>
+        prev.map((brick) =>
+          brick.instanceId === sourceBrickId
+            ? { ...brick, position, rotation }
+            : brick
+        )
+      );
+      setSelectedBrickIds([sourceBrickId]);
+      setConnectMode({ phase: 'pick-source', sourceBrickId });
+    },
+    [commitBricks]
+  );
+
+  const handleCancelConnect = useCallback(() => {
+    setConnectMode(null);
   }, []);
 
   // Encaixar rigorosamente aos pinos inferiores ou mesa (Snap to Studs) para selecionadas
@@ -444,12 +527,19 @@ export function App() {
   // Deletar todas as peças selecionadas
   const handleDeleteSelected = useCallback(() => {
     if (selectedBrickIds.length === 0) return;
+    if (
+      connectMode?.sourceBrickId &&
+      selectedBrickIds.includes(connectMode.sourceBrickId)
+    ) {
+      setConnectMode(null);
+    }
     commitBricks((prev) => prev.filter((b) => !selectedBrickIds.includes(b.instanceId)));
     setSelectedBrickIds([]);
-  }, [selectedBrickIds, commitBricks]);
+  }, [selectedBrickIds, commitBricks, connectMode]);
 
   // Limpar mesa de montagem
   const handleClearAll = useCallback(() => {
+    setConnectMode(null);
     commitBricks([]);
     setSelectedBrickIds([]);
   }, [commitBricks]);
@@ -493,6 +583,7 @@ export function App() {
         console.warn('[LDraw Project] Nenhuma peça válida encontrada no arquivo LDraw.');
         return;
       }
+      setConnectMode(null);
       commitBricks(imported);
       setSelectedBrickIds([]);
       setCurrentProjectName(filename);
@@ -554,7 +645,9 @@ export function App() {
         e.preventDefault();
         handleDuplicateSelected();
       } else if (e.key === 'Escape') {
-        if (activePlacement) {
+        if (connectMode) {
+          setConnectMode(null);
+        } else if (activePlacement) {
           setActivePlacement(null);
         } else {
           setSelectedBrickIds([]);
@@ -572,6 +665,7 @@ export function App() {
     handleDuplicateSelected,
     handleSnapSelectedToStuds,
     activePlacement,
+    connectMode,
   ]);
 
   return (
@@ -611,7 +705,8 @@ export function App() {
           onRotateSelected={handleRotateSelected}
           onDuplicateSelected={handleDuplicateSelected}
           onDeleteSelected={handleDeleteSelected}
-          onSnapToStuds={handleSnapSelectedToStuds}
+          onStartConnect={handleStartConnect}
+          connectModeActive={connectMode !== null}
           onClearAll={handleClearAll}
           hasSelection={selectedBrickIds.length > 0}
           selectionCount={selectedBrickIds.length}
@@ -650,6 +745,11 @@ export function App() {
             onConfirmPlacement={handleConfirmPlacement}
             onCancelPlacement={handleCancelPlacement}
             onStartReposition={handleStartReposition}
+            connectMode={connectMode}
+            onSelectConnectBrick={handleSelectConnectBrick}
+            onSelectConnectSource={handleSelectConnectSource}
+            onConfirmConnect={handleConfirmConnect}
+            onCancelConnect={handleCancelConnect}
           />
         </div>
 

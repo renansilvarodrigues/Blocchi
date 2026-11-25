@@ -29,7 +29,8 @@ interface LeftToolBarProps {
   onRotateSelected: () => void;
   onDuplicateSelected: () => void;
   onDeleteSelected: () => void;
-  onSnapToStuds: () => void;
+  onStartConnect: () => void;
+  connectModeActive: boolean;
   onClearAll: () => void;
   hasSelection: boolean;
   selectionCount: number;
@@ -48,7 +49,8 @@ export const LeftToolBar: React.FC<LeftToolBarProps> = ({
   onRotateSelected,
   onDuplicateSelected,
   onDeleteSelected,
-  onSnapToStuds,
+  onStartConnect,
+  connectModeActive,
   onClearAll,
   hasSelection,
   selectionCount,
@@ -314,18 +316,20 @@ export const LeftToolBar: React.FC<LeftToolBarProps> = ({
         <RotateCw size={16} />
       </button>
 
-      {/* Conectar / Encaixar aos Pinos (Snap to Studs) */}
+      {/* Encaixar ponto-a-ponto (Mecabricks) */}
       <button
-        onClick={onSnapToStuds}
-        disabled={!hasSelection}
-        className={`w-8 h-8 rounded flex items-center justify-center transition-all ${
-          hasSelection
-            ? 'text-amber-400 hover:text-amber-300 hover:bg-amber-950/40'
-            : 'text-zinc-600 cursor-not-allowed'
+        onClick={onStartConnect}
+        className={`w-8 h-8 rounded flex items-center justify-center transition-all relative ${
+          connectModeActive
+            ? 'bg-amber-600 text-white shadow-md ring-2 ring-amber-300/50'
+            : 'text-amber-400 hover:text-amber-300 hover:bg-amber-950/40'
         }`}
-        title="Encaixar / Conectar aos pinos inferiores ou mesa (S)"
+        title="Encaixar ponto-a-ponto: escolha um conector de origem e outro de destino (Esc cancela)"
       >
         <Magnet size={16} />
+        {connectModeActive && (
+          <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-400 shadow" />
+        )}
       </button>
 
       {/* Duplicar */}

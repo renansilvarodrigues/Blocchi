@@ -26,7 +26,8 @@ https://images.unsplash.com/photo-1716406756220-a1e40d06420d?q=80&w=2070&auto=fo
 
 ### 🧲 Snapping & Manipulação 3D Direta
 - **Manipulador 3D Interativo (`TransformControls`)**: Setas 3D nos eixos X, Y e Z diretamente sobre a peça selecionada no canvas para translação e anéis para rotação.
-- **Encaixe Inteligente (Snap to Studs)**: Ao pressionar **`S`** ou o botão de ímã, a peça analisa o volume abaixo e se conecta perfeitamente aos pinos das peças inferiores ou assenta na mesa.
+- **Encaixe Inteligente (Snap to Studs)**: Ao pressionar **`S`**, a peça analisa o volume abaixo e se conecta perfeitamente aos pinos das peças inferiores ou assenta na mesa.
+- **Encaixar Ponto-a-Ponto (Estilo Mecabricks)**: O botão de ímã ativa o modo de encaixe exato por conectores. Escolha um conector de origem (destacado em laranja) e um de destino compatível (hover verde); a peça é movida e rotacionada respeitando normal/eixo e `seatOffset` em LDU, com suporte a System, Duplo e encaixes híbridos no passo de 20 LDU. Cancela com **`Esc`** ou botão direito.
 - **Inserção sem Colisão**: Ao adicionar uma peça com outra selecionada, ela é montada diretamente no topo dos pinos correspondentes.
 - **Navegação Segura**: A seleção das peças é mantida de forma estável enquanto você orbita, move ou dá zoom na viewport.
 

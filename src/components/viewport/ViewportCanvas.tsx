@@ -8,6 +8,8 @@ import type {
   ToolMode,
   SelectionSubMode,
   ActivePlacement,
+  ConnectModeState,
+  PartConnector,
 } from '../../types/lego';
 import { createAssemblyTable } from './ViewportGrid';
 import { ViewportGizmo } from './ViewportGizmo';
@@ -22,11 +24,24 @@ import {
 import { loadUnifiedBrick } from '../../ldraw/ldrawLoaderHelper';
 import { getPartDefinitionOrFallback } from '../../ldraw/partsCatalogService';
 import {
+  alignConnectorPair,
   ensurePartConnectors,
+  ensurePartConnectorsForBricks,
   findBestSnap,
+  findConnectorTargets,
+  getBrickConnectorAnchors,
   getConnectorColor,
 } from '../../ldraw/connectorRegistry';
-import type { SnapResult } from '../../ldraw/connectorRegistry';
+import type { ConnectorAnchor, SnapResult } from '../../ldraw/connectorRegistry';
+
+interface ConnectMarkerData {
+  brickId: string;
+  connector: PartConnector;
+  targetBrickId?: string;
+  baseMaterial: THREE.Material;
+  hoverMaterial: THREE.Material;
+  hoverable: boolean;
+}
 
 interface ViewportCanvasProps {
   bricks: PlacedBrick[];
@@ -58,6 +73,15 @@ interface ViewportCanvasProps {
   ) => void;
   onCancelPlacement: () => void;
   onStartReposition: (brick: PlacedBrick) => void;
+  connectMode: ConnectModeState | null;
+  onSelectConnectBrick: (brickId: string) => void;
+  onSelectConnectSource: (brickId: string, connectorId: string) => void;
+  onConfirmConnect: (
+    sourceBrickId: string,
+    position: [number, number, number],
+    rotation: [number, number, number]
+  ) => void;
+  onCancelConnect: () => void;
 }
 
 export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
@@ -77,6 +101,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   onConfirmPlacement,
   onCancelPlacement,
   onStartReposition,
+  connectMode,
+  onSelectConnectBrick,
+  onSelectConnectSource,
+  onConfirmConnect,
+  onCancelConnect,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -117,6 +146,34 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const snapIndicatorGroupRef = useRef<THREE.Group | null>(null);
   const snapIndicatorRingRef = useRef<THREE.Mesh | null>(null);
   const snapIndicatorDotRef = useRef<THREE.Mesh | null>(null);
+
+  const connectModeRef = useRef<ConnectModeState | null>(connectMode);
+  const connectMarkersGroupRef = useRef<THREE.Group | null>(null);
+  const connectMarkersRef = useRef<THREE.Mesh[]>([]);
+  const hoveredConnectMarkerRef = useRef<THREE.Mesh | null>(null);
+  const onSelectConnectBrickRef = useRef(onSelectConnectBrick);
+  const onSelectConnectSourceRef = useRef(onSelectConnectSource);
+  const onConfirmConnectRef = useRef(onConfirmConnect);
+  const onCancelConnectRef = useRef(onCancelConnect);
+
+  const connectMarkersKey = connectMode
+    ? `${connectMode.phase}:${connectMode.sourceBrickId ?? ''}:${connectMode.sourceConnectorId ?? ''}`
+    : null;
+  const [connectMarkersInfo, setConnectMarkersInfo] = useState<{
+    key: string;
+    count: number;
+  } | null>(null);
+  const connectSourceExists =
+    connectMode?.phase === 'pick-brick' ||
+    (connectMode?.sourceBrickId != null &&
+      bricks.some((brick) => brick.instanceId === connectMode.sourceBrickId));
+  const connectMarkersLoading =
+    connectMode !== null &&
+    connectMode.phase !== 'pick-brick' &&
+    connectSourceExists &&
+    connectMarkersInfo?.key !== connectMarkersKey;
+  const connectMarkerCount =
+    connectMarkersInfo?.key === connectMarkersKey ? connectMarkersInfo.count : 0;
 
   const updateSnapIndicator = useCallback((snap: SnapResult | null) => {
     const group = snapIndicatorGroupRef.current;
@@ -175,6 +232,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     onConfirmPlacementRef.current = onConfirmPlacement;
     onCancelPlacementRef.current = onCancelPlacement;
     onStartRepositionRef.current = onStartReposition;
+    connectModeRef.current = connectMode;
+    onSelectConnectBrickRef.current = onSelectConnectBrick;
+    onSelectConnectSourceRef.current = onSelectConnectSource;
+    onConfirmConnectRef.current = onConfirmConnect;
+    onCancelConnectRef.current = onCancelConnect;
   }, [
     selectedBrickId,
     selectedBrickIds,
@@ -185,6 +247,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     onConfirmPlacement,
     onCancelPlacement,
     onStartReposition,
+    connectMode,
+    onSelectConnectBrick,
+    onSelectConnectSource,
+    onConfirmConnect,
+    onCancelConnect,
   ]);
 
   // Inicialização da Cena Three.js
@@ -583,6 +650,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     snapIndicatorRingRef.current = ring;
     snapIndicatorDotRef.current = dot;
 
+    const connectMarkersGroup = new THREE.Group();
+    connectMarkersGroup.name = 'connect_mode_markers';
+    scene.add(connectMarkersGroup);
+    connectMarkersGroupRef.current = connectMarkersGroup;
+
     // Hook de depuração restrito ao ambiente de desenvolvimento.
     if (import.meta.env.DEV) {
       (window as unknown as Record<string, unknown>).__blocchiDebug = {
@@ -630,6 +702,14 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       cancelAnimationFrame(animationFrameId);
       window.removeEventListener('resize', handleResize);
       scene.remove(snapIndicatorGroup);
+      scene.remove(connectMarkersGroup);
+      for (const marker of connectMarkersRef.current) {
+        marker.geometry.dispose();
+        const material = marker.material;
+        if (Array.isArray(material)) material.forEach((item) => item.dispose());
+        else material.dispose();
+      }
+      connectMarkersRef.current = [];
       ring.geometry.dispose();
       ringMaterial.dispose();
       dot.geometry.dispose();
@@ -655,6 +735,14 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         MIDDLE: THREE.MOUSE.DOLLY,
         RIGHT: THREE.MOUSE.ROTATE,
       };
+    } else if (connectMode) {
+      // No modo Encaixar, o botão esquerdo orbita a cena quando arrastado e
+      // seleciona conectores em cliques curtos.
+      controls.mouseButtons = {
+        LEFT: THREE.MOUSE.ROTATE,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.PAN,
+      };
     } else if (selectionSubMode === 'box') {
       controls.mouseButtons = {
         LEFT: -1 as unknown as THREE.MOUSE,
@@ -668,7 +756,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         RIGHT: THREE.MOUSE.PAN,
       };
     }
-  }, [selectionSubMode, activePlacement]);
+  }, [selectionSubMode, activePlacement, connectMode]);
 
   // Atualizar modo e configurações do TransformControls
   useEffect(() => {
@@ -809,6 +897,12 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       helpersGroup.remove(helpersGroup.children[0]);
     }
 
+    // No modo Encaixar, o gizmo fica desanexado para não bloquear os conectores.
+    if (connectMode) {
+      if (tc) tc.detach();
+      return;
+    }
+
     // Se estiver em modo reposicionamento, o gizmo e as caixas ficam ocultos durante o arraste livre
     if (activePlacement?.mode === 'reposition') {
       if (tc) tc.detach();
@@ -836,7 +930,142 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     } else if (tc) {
       tc.detach();
     }
-  }, [selectedBrickIds, selectedBrickId, bricks, activePlacement]);
+  }, [selectedBrickIds, selectedBrickId, bricks, activePlacement, connectMode]);
+
+  // Marcadores e alvos compatíveis do modo Encaixar
+  useEffect(() => {
+    const group = connectMarkersGroupRef.current;
+    if (!group) return;
+
+    let cancelled = false;
+    const meshes: THREE.Mesh[] = [];
+    const materials: THREE.Material[] = [];
+    let sphereGeometry: THREE.SphereGeometry | null = null;
+    const markersKey = connectMarkersKey;
+
+    const clearMarkers = () => {
+      while (group.children.length > 0) {
+        group.remove(group.children[0]);
+      }
+      connectMarkersRef.current = [];
+      hoveredConnectMarkerRef.current = null;
+      for (const material of materials) material.dispose();
+      materials.length = 0;
+      sphereGeometry?.dispose();
+      sphereGeometry = null;
+    };
+
+    clearMarkers();
+
+    if (!connectMode || !markersKey) {
+      if (containerRef.current) containerRef.current.style.cursor = 'default';
+      return clearMarkers;
+    }
+    if (containerRef.current) containerRef.current.style.cursor = 'crosshair';
+
+    const sourceBrick = bricks.find(
+      (brick) => brick.instanceId === connectMode.sourceBrickId
+    );
+    if (!sourceBrick) {
+      return clearMarkers;
+    }
+
+    const buildMarkers = async () => {
+      if (connectMode.phase === 'pick-target') {
+        await ensurePartConnectorsForBricks(bricks);
+      } else {
+        await ensurePartConnectors(sourceBrick.partId);
+      }
+      if (cancelled) return;
+
+      sphereGeometry = new THREE.SphereGeometry(0.075, 12, 12);
+      const materialCache = new Map<number, THREE.MeshBasicMaterial>();
+      const materialFor = (color: number, opacity: number = 0.92) => {
+        const key = color;
+        const cached = materialCache.get(key);
+        if (cached) return cached;
+        const material = new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity,
+          depthTest: false,
+          depthWrite: false,
+        });
+        materialCache.set(key, material);
+        materials.push(material);
+        return material;
+      };
+
+      const hoverMaterial = materialFor(0x22c55e, 1);
+      const chosenSourceMaterial = materialFor(0xf59e0b, 1);
+      const sourceAnchors = getBrickConnectorAnchors(sourceBrick);
+
+      const addMarker = (
+        anchor: ConnectorAnchor,
+        options: {
+          targetBrickId?: string;
+          chosenSource?: boolean;
+        } = {}
+      ) => {
+        const baseMaterial = options.chosenSource
+          ? chosenSourceMaterial
+          : materialFor(getConnectorColor(anchor.connector.kind));
+        const marker = new THREE.Mesh(
+          sphereGeometry as THREE.SphereGeometry,
+          baseMaterial
+        );
+        marker.position.copy(anchor.worldPosition);
+        marker.scale.setScalar(options.chosenSource ? 1.65 : 1);
+        marker.renderOrder = 1600;
+        marker.userData = {
+          brickId: anchor.brickId,
+          connector: anchor.connector,
+          targetBrickId: options.targetBrickId,
+          baseMaterial,
+          hoverMaterial: options.chosenSource
+            ? chosenSourceMaterial
+            : hoverMaterial,
+          hoverable: !options.chosenSource,
+        } satisfies ConnectMarkerData;
+        group.add(marker);
+        meshes.push(marker);
+      };
+
+      let markerCount = 0;
+
+      if (connectMode.phase === 'pick-source') {
+        for (const anchor of sourceAnchors) addMarker(anchor);
+        markerCount = sourceAnchors.length;
+      } else {
+        const sourceAnchor = sourceAnchors.find(
+          (anchor) => anchor.connector.id === connectMode.sourceConnectorId
+        );
+        if (sourceAnchor) {
+          addMarker(sourceAnchor, { chosenSource: true });
+          const targets = findConnectorTargets(
+            sourceBrick,
+            sourceAnchor.connector,
+            bricks
+          );
+          for (const target of targets) {
+            addMarker(target, { targetBrickId: target.brickId });
+          }
+          markerCount = targets.length;
+        }
+      }
+
+      if (cancelled) return;
+      connectMarkersRef.current = meshes;
+      setConnectMarkersInfo({ key: markersKey, count: markerCount });
+    };
+
+    void buildMarkers();
+
+    return () => {
+      cancelled = true;
+      clearMarkers();
+    };
+  }, [connectMode, bricks, connectMarkersKey]);
 
   // Gerenciamento da Peça Fantasma / Ghost Mode para Inserção, Duplicação e Reposicionamento Livre
   useEffect(() => {
@@ -985,6 +1214,45 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     };
   }, [activePlacement, engineMode, updateSnapIndicator]);
 
+  const connectMarkerAt = (
+    event: React.PointerEvent<HTMLDivElement>
+  ): THREE.Mesh | null => {
+    const container = containerRef.current;
+    const camera = cameraRef.current;
+    const group = connectMarkersGroupRef.current;
+    if (!container || !camera || !group || group.children.length === 0) return null;
+
+    const rect = container.getBoundingClientRect();
+    const mouse = new THREE.Vector2(
+      ((event.clientX - rect.left) / container.clientWidth) * 2 - 1,
+      -((event.clientY - rect.top) / container.clientHeight) * 2 + 1
+    );
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(mouse, camera);
+    const hit = raycaster.intersectObjects(group.children, false)[0];
+    return hit ? (hit.object as THREE.Mesh) : null;
+  };
+
+  const updateConnectMarkerHover = (marker: THREE.Mesh | null) => {
+    const previous = hoveredConnectMarkerRef.current;
+    if (previous === marker) return;
+
+    if (previous) {
+      const previousData = previous.userData as ConnectMarkerData;
+      previous.material = previousData.baseMaterial;
+    }
+
+    hoveredConnectMarkerRef.current = marker;
+    const container = containerRef.current;
+    const data = marker?.userData as ConnectMarkerData | undefined;
+    if (marker && data?.hoverable) {
+      marker.material = data.hoverMaterial;
+      if (container) container.style.cursor = 'pointer';
+    } else if (container && connectModeRef.current) {
+      container.style.cursor = 'crosshair';
+    }
+  };
+
   // Captura do clique inicial
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     const container = containerRef.current;
@@ -1001,7 +1269,12 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       pointerDownPosRef.current = { x: event.clientX, y: event.clientY };
 
       // Se estiver no modo Caixa de Seleção e não estiver inserindo/reposicionando peça
-      if (selectionSubMode === 'box' && !activePlacement && activeTool === 'select') {
+      if (
+        selectionSubMode === 'box' &&
+        !activePlacement &&
+        !connectModeRef.current &&
+        activeTool === 'select'
+      ) {
         setSelectionBoxRect({
           startX: localX,
           startY: localY,
@@ -1019,6 +1292,13 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     const rect = container.getBoundingClientRect();
 
     lastPointerPosRef.current = { x: event.clientX, y: event.clientY };
+
+    if (connectModeRef.current) {
+      if (!isTransformDraggingRef.current) {
+        updateConnectMarkerHover(connectMarkerAt(event));
+      }
+      return;
+    }
 
     // Atualizar retângulo da caixa de seleção
     if (selectionBoxRect) {
@@ -1192,6 +1472,100 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
   // Processamento de seleção por clique, multi-seleção com Ctrl e confirmação de inserção/reposicionamento
   const handlePointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
+    // 0. Modo Encaixar ponto-a-ponto
+    const mode = connectModeRef.current;
+    if (mode && event.button === 0) {
+      const down = pointerDownPosRef.current;
+      pointerDownPosRef.current = null;
+      if (!down) return;
+
+      const dragDistance = Math.hypot(
+        event.clientX - down.x,
+        event.clientY - down.y
+      );
+      if (dragDistance > 8 || isTransformDraggingRef.current) return;
+
+      if (mode.phase === 'pick-brick') {
+        const camera = cameraRef.current;
+        const group = bricksGroupRef.current;
+        const container = containerRef.current;
+        if (!camera || !group || !container) return;
+
+        const rect = container.getBoundingClientRect();
+        const mouse = new THREE.Vector2(
+          ((event.clientX - rect.left) / container.clientWidth) * 2 - 1,
+          -((event.clientY - rect.top) / container.clientHeight) * 2 + 1
+        );
+        const raycaster = new THREE.Raycaster();
+        raycaster.setFromCamera(mouse, camera);
+        const hit = raycaster
+          .intersectObjects(group.children, true)
+          .find(
+            (intersection) =>
+              (intersection.object as THREE.Mesh).isMesh &&
+              intersection.object.visible
+          );
+        if (!hit) return;
+
+        let target: THREE.Object3D | null = hit.object;
+        while (target && target.parent && target.parent !== group) {
+          target = target.parent;
+        }
+        if (target?.name) {
+          onSelectConnectBrickRef.current(target.name);
+        }
+        return;
+      }
+
+      const marker = connectMarkerAt(event);
+      if (!marker) return;
+      const markerData = marker.userData as ConnectMarkerData;
+
+      if (mode.phase === 'pick-source') {
+        onSelectConnectSourceRef.current(
+          markerData.brickId,
+          markerData.connector.id
+        );
+        return;
+      }
+
+      if (!mode.sourceBrickId || !mode.sourceConnectorId) return;
+      if (!markerData.targetBrickId) return;
+
+      const sourceBrick = bricksRef.current.find(
+        (brick) => brick.instanceId === mode.sourceBrickId
+      );
+      const targetBrick = bricksRef.current.find(
+        (brick) => brick.instanceId === markerData.targetBrickId
+      );
+      if (!sourceBrick || !targetBrick) return;
+
+      const sourceAnchor = getBrickConnectorAnchors(sourceBrick).find(
+        (anchor) => anchor.connector.id === mode.sourceConnectorId
+      );
+      if (!sourceAnchor) return;
+
+      const alignment = alignConnectorPair(
+        sourceBrick,
+        sourceAnchor.connector,
+        targetBrick,
+        markerData.connector
+      );
+      if (!alignment) return;
+
+      const round = (value: number) => Math.round(value * 10000) / 10000;
+      onConfirmConnectRef.current(
+        sourceBrick.instanceId,
+        [round(alignment.position.x), round(alignment.position.y), round(alignment.position.z)],
+        [
+          round(alignment.rotation.x),
+          round(alignment.rotation.y),
+          round(alignment.rotation.z),
+        ]
+      );
+      return;
+    }
+
     // 1. Confirmação de Posicionamento Flutuante (Inserção, Duplicação ou Reposicionamento)
     if (activePlacement && event.button === 0 && ghostMeshRef.current) {
       if (activePlacement.mode === 'reposition') {
@@ -1329,8 +1703,13 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     }
   };
 
-  // Cancelar inserção/duplicação/reposicionamento com botão direito
+  // Cancelar Encaixar / inserção / duplicação / reposicionamento com botão direito
   const handleContextMenu = (e: React.MouseEvent) => {
+    if (connectModeRef.current) {
+      e.preventDefault();
+      onCancelConnectRef.current();
+      return;
+    }
     if (activePlacement) {
       e.preventDefault();
       onCancelPlacementRef.current();
@@ -1340,6 +1719,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   // Esconder e mostrar ghost mesh ao sair/entrar no canvas
   const handlePointerLeave = () => {
     updateSnapIndicator(null);
+    updateConnectMarkerHover(null);
     if (ghostMeshRef.current && activePlacement?.mode !== 'reposition') {
       ghostMeshRef.current.visible = false;
     }
@@ -1375,6 +1755,10 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     },
     []
   );
+
+  const connectSourceBrick = connectMode?.sourceBrickId
+    ? bricks.find((brick) => brick.instanceId === connectMode.sourceBrickId) ?? null
+    : null;
 
   return (
     <div
@@ -1442,6 +1826,53 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         </div>
       )}
 
+      {/* Banner do modo Encaixar ponto-a-ponto */}
+      {connectMode && (
+        <div className="absolute top-3 left-1/2 -translate-x-1/2 bg-[#1b1b24]/95 border border-emerald-500/60 shadow-2xl backdrop-blur-md px-4 py-2 rounded-full flex items-center gap-3 text-xs text-zinc-100 z-40 pointer-events-none animate-in fade-in slide-in-from-top-2">
+          <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
+          <span>
+            <strong className="text-emerald-400 font-medium">Encaixar:</strong>{' '}
+            {connectMode.phase === 'pick-brick'
+              ? 'clique na peça de origem'
+              : connectMode.phase === 'pick-source'
+                ? 'clique em um conector de origem'
+                : 'clique em um conector de destino'}
+          </span>
+          {connectSourceBrick && (
+            <>
+              <span className="text-zinc-600">|</span>
+              <span className="text-zinc-300 max-w-[18rem] truncate">
+                {connectSourceBrick.name}
+              </span>
+            </>
+          )}
+          {connectMode.phase === 'pick-target' && (
+            <>
+              <span className="text-zinc-600">|</span>
+              <span className="text-emerald-300 font-mono">
+                {connectMarkersLoading
+                  ? 'carregando...'
+                  : `${connectMarkerCount} ${connectMarkerCount === 1 ? 'alvo' : 'alvos'}`}
+              </span>
+            </>
+          )}
+          {connectMode.phase === 'pick-source' && !connectMarkersLoading && (
+            <>
+              <span className="text-zinc-600">|</span>
+              <span className="text-amber-300 font-mono">
+                {connectMarkerCount}{' '}
+                {connectMarkerCount === 1 ? 'conector' : 'conectores'}
+              </span>
+            </>
+          )}
+          <span className="text-zinc-600">|</span>
+          <kbd className="px-1.5 py-0.5 bg-[#2c2c38] border border-[#444455] rounded text-[10px] font-mono text-zinc-300">
+            Esc / Botão Direito
+          </kbd>
+          <span>cancelar</span>
+        </div>
+      )}
+
       {/* Loading overlay suave quando carrega LDraw */}
       {isLoading && (
         <div className="absolute top-4 left-4 bg-black/60 backdrop-blur-md px-3 py-1.5 rounded-full border border-amber-500/30 flex items-center gap-2 text-xs text-amber-300 pointer-events-none z-20">
@@ -1457,7 +1888,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         <span>H: 24 LDU Brick / 8 LDU Plate</span>
         <span className="text-zinc-600">|</span>
         <span className="text-amber-400 font-mono">
-          {selectionSubMode === 'box' && activeTool === 'select'
+          {connectMode
+            ? 'Encaixar Ponto-a-Ponto'
+            : selectionSubMode === 'box' && activeTool === 'select'
             ? 'Caixa de Seleção (Marquee)'
             : activeTool === 'rotate'
             ? 'Giro 3D Ativo (R)'

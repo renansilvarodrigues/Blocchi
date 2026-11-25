@@ -126,6 +126,8 @@ export interface PartConnector {
   priority: number;
   radiusLDU?: number;
   depthLDU?: number;
+  /** Profundidade de assentamento do socket, medida a partir da face de encaixe. */
+  seatOffsetLDU?: number;
   primitive?: string;
 }
 
@@ -160,6 +162,12 @@ export interface PlacedBrick {
   position: [number, number, number]; // in Three.js world units
   rotation: [number, number, number]; // Euler angles (radians)
   flexibleCurvePoints?: [number, number, number][]; // Pontos de controle da spline se for peça flexível
+}
+
+export interface ConnectModeState {
+  phase: 'pick-brick' | 'pick-source' | 'pick-target';
+  sourceBrickId?: string;
+  sourceConnectorId?: string;
 }
 
 export interface ActivePlacement {
