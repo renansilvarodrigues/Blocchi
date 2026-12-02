@@ -149,6 +149,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
   const connectModeRef = useRef<ConnectModeState | null>(connectMode);
   const connectMarkersGroupRef = useRef<THREE.Group | null>(null);
+  const connectorDebugGroupRef = useRef<THREE.Group | null>(null);
   const connectMarkersRef = useRef<THREE.Mesh[]>([]);
   const hoveredConnectMarkerRef = useRef<THREE.Mesh | null>(null);
   const onSelectConnectBrickRef = useRef(onSelectConnectBrick);
@@ -163,6 +164,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     key: string;
     count: number;
   } | null>(null);
+  const [connectorDebugCount, setConnectorDebugCount] = useState(0);
   const connectSourceExists =
     connectMode?.phase === 'pick-brick' ||
     (connectMode?.sourceBrickId != null &&
@@ -655,6 +657,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     scene.add(connectMarkersGroup);
     connectMarkersGroupRef.current = connectMarkersGroup;
 
+    const connectorDebugGroup = new THREE.Group();
+    connectorDebugGroup.name = 'connector_debug_markers';
+    scene.add(connectorDebugGroup);
+    connectorDebugGroupRef.current = connectorDebugGroup;
+
     // Hook de depuração restrito ao ambiente de desenvolvimento.
     if (import.meta.env.DEV) {
       (window as unknown as Record<string, unknown>).__blocchiDebug = {
@@ -703,6 +710,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       window.removeEventListener('resize', handleResize);
       scene.remove(snapIndicatorGroup);
       scene.remove(connectMarkersGroup);
+      scene.remove(connectorDebugGroup);
       for (const marker of connectMarkersRef.current) {
         marker.geometry.dispose();
         const material = marker.material;
@@ -1067,6 +1075,110 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     };
   }, [connectMode, bricks, connectMarkersKey]);
 
+  // Overlay de depuração: mostra todos os conectores e suas normais no viewport.
+  useEffect(() => {
+    const group = connectorDebugGroupRef.current;
+    if (!group) return;
+
+    let cancelled = false;
+    const disposables: Array<{ dispose: () => void }> = [];
+
+    const clear = () => {
+      while (group.children.length > 0) {
+        group.remove(group.children[0]);
+      }
+      for (const disposable of disposables) disposable.dispose();
+      disposables.length = 0;
+    };
+
+    clear();
+
+    if (!settings.showConnectorDebug) {
+      return;
+    }
+
+    const build = async () => {
+      await ensurePartConnectorsForBricks(bricks);
+      if (cancelled) return;
+
+      const sphereGeometry = new THREE.SphereGeometry(0.06, 10, 10);
+      disposables.push(sphereGeometry);
+
+      const materialCache = new Map<number, THREE.MeshBasicMaterial>();
+      const materialFor = (color: number) => {
+        const cached = materialCache.get(color);
+        if (cached) return cached;
+        const material = new THREE.MeshBasicMaterial({
+          color,
+          transparent: true,
+          opacity: 0.9,
+          depthTest: false,
+          depthWrite: false,
+        });
+        materialCache.set(color, material);
+        disposables.push(material);
+        return material;
+      };
+
+      let count = 0;
+
+      for (const brick of bricks) {
+        for (const anchor of getBrickConnectorAnchors(brick)) {
+          const color = getConnectorColor(anchor.connector.kind);
+
+          const marker = new THREE.Mesh(sphereGeometry, materialFor(color));
+          marker.position.copy(anchor.worldPosition);
+          marker.renderOrder = 2000;
+          group.add(marker);
+
+          const arrow = new THREE.ArrowHelper(
+            anchor.worldNormal,
+            anchor.worldPosition,
+            0.22,
+            color,
+            0.07,
+            0.035
+          );
+          arrow.traverse((child) => {
+            const renderable = child as THREE.Mesh & THREE.Line;
+            if (!renderable.isMesh && !renderable.isLine) return;
+
+            child.renderOrder = 2001;
+            const material = renderable.material;
+            if (Array.isArray(material)) {
+              for (const item of material) {
+                item.depthTest = false;
+                item.depthWrite = false;
+                item.transparent = true;
+                item.opacity = 0.85;
+                disposables.push(item);
+              }
+            } else if (material) {
+              material.depthTest = false;
+              material.depthWrite = false;
+              material.transparent = true;
+              material.opacity = 0.85;
+              disposables.push(material);
+            }
+
+            if (renderable.geometry) disposables.push(renderable.geometry);
+          });
+          group.add(arrow);
+          count++;
+        }
+      }
+
+      if (!cancelled) setConnectorDebugCount(count);
+    };
+
+    void build();
+
+    return () => {
+      cancelled = true;
+      clear();
+    };
+  }, [bricks, settings.showConnectorDebug]);
+
   // Gerenciamento da Peça Fantasma / Ghost Mode para Inserção, Duplicação e Reposicionamento Livre
   useEffect(() => {
     const scene = sceneRef.current;
@@ -1377,7 +1489,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 partId: activePlacement.partDef.id,
                 position: tentative,
                 rotation: ghostRotationRef.current,
-                bricks: [hitBrick],
+                bricks: bricksRef.current,
                 excludeBrickIds: excludedIds,
                 toleranceLDU: settingsRef.current.snapToleranceLDU,
                 supportBrickId: hitBrick.instanceId,
@@ -1878,6 +1990,16 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         <div className="absolute top-4 left-4 bg-black/60 backdrop-blur-md px-3 py-1.5 rounded-full border border-amber-500/30 flex items-center gap-2 text-xs text-amber-300 pointer-events-none z-20">
           <div className="w-2.5 h-2.5 rounded-full border-2 border-amber-400 border-t-transparent animate-spin" />
           <span>Carregando LDraw...</span>
+        </div>
+      )}
+
+      {settings.showConnectorDebug && (
+        <div className="absolute bottom-3 right-3 bg-[#1e1e24]/90 backdrop-blur-md px-2.5 py-1 rounded border border-fuchsia-500/40 text-[10px] text-fuchsia-200 pointer-events-none flex items-center gap-2 z-20 shadow-md">
+          <span className="w-1.5 h-1.5 rounded-full bg-fuchsia-400 animate-pulse" />
+          <span>Debug Conectores</span>
+          <span className="font-mono text-fuchsia-300 font-semibold">
+            {connectorDebugCount}
+          </span>
         </div>
       )}
 

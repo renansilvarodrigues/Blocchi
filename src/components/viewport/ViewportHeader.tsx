@@ -8,6 +8,7 @@ import {
   Sun,
   Magnet,
   Zap,
+  Bug,
   RotateCcw
 } from 'lucide-react';
 import type { ViewportSettings } from '../../types/lego';
@@ -116,6 +117,21 @@ export const ViewportHeader: React.FC<ViewportHeaderProps> = ({
           <option value={30}>30 LDU</option>
           <option value={40}>40 LDU</option>
         </select>
+
+        <button
+          onClick={() =>
+            onUpdateSettings({ showConnectorDebug: !settings.showConnectorDebug })
+          }
+          className={`flex items-center gap-1 px-2 py-1 rounded border transition-colors ${
+            settings.showConnectorDebug
+              ? 'bg-fuchsia-500/20 border-fuchsia-500/50 text-fuchsia-300'
+              : 'bg-transparent border-transparent text-zinc-400 hover:bg-zinc-800'
+          }`}
+          title="Debug de Conectores (D): mostra todos os pontos e normais de encaixe"
+        >
+          <Bug size={13} />
+          <span className="text-[11px]">Debug</span>
+        </button>
 
         <div className="h-3.5 w-px bg-zinc-700/60" />
 

@@ -127,6 +127,21 @@ export const CURATED_PARTS_LIST = [
   { id: '14696', name: 'Technic Chain Link Reinforced', category: 'Various Parts', studsX: 1, studsZ: 1, heightPlates: 1, hasStuds: false, isFlexible: true },
 ];
 
+export const EXTRA_PART_ROOTS = [
+  'parts/28621.dat',
+  'parts/11090.dat',
+  'parts/6628.dat',
+  'parts/3818.dat',
+  'parts/3819.dat',
+  'parts/3820.dat',
+  'parts/3626.dat',
+  'parts/970.dat',
+  'parts/970c02.dat',
+  'parts/983.dat',
+  'parts/64567a.dat',
+  'parts/64567b.dat',
+];
+
 /**
  * Normaliza categorias de metadados LDraw para a taxonomia padrão do Blocchi
  */
@@ -611,6 +626,10 @@ export async function extractAndIndexLibrary() {
       description: description,
       isFlexible: item.isFlexible || false,
     });
+  }
+
+  for (const filename of EXTRA_PART_ROOTS) {
+    extractPartRecursive(filename);
   }
 
   // 4b. Substituir p/stud.dat por uma versão explícita de alta resolução.

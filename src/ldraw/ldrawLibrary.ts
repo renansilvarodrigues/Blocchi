@@ -633,6 +633,10 @@ async function getProcessedFile(canonicalPath: string): Promise<ProcessedFile> {
   return processed;
 }
 
+const LDRAW_PART_ALIASES: Record<string, string> = {
+  '64567': '64567a',
+};
+
 function normalizePartRequest(partId: string): string[] {
   const clean = partId
     .trim()
@@ -642,6 +646,10 @@ function normalizePartRequest(partId: string): string[] {
   if (!clean) return [];
 
   const candidates: string[] = [];
+  const alias = LDRAW_PART_ALIASES[clean.toLowerCase()];
+  if (alias) {
+    candidates.push(`parts/${alias}.dat`, `${alias}.dat`);
+  }
   if (clean.toLowerCase().endsWith('.dat') || clean.toLowerCase().endsWith('.ldr')) {
     candidates.push(clean);
   } else {

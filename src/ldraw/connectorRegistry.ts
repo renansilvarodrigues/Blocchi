@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type {
+  ConnectorJoint,
   ConnectorKind,
   ConnectorRole,
   LegoPartDefinition,
@@ -11,18 +12,42 @@ import { getPartDefinitionOrFallback } from './partsCatalogService';
 import { preloadLDrawPart, resolveLDrawPath } from './ldrawLibrary';
 import { HALF_STUD, LDU_SCALE } from './proceduralBricks';
 
-const SYSTEM_PITCH = 20;
-const DUPLO_PITCH = 40;
-const ANTI_STUD_DEPTH = 20;
-const MAX_EXTRACTION_DEPTH = 28;
-const MAX_PRIMITIVE_INSTANCES = 20000;
+export const SYSTEM_PITCH = 20;
+export const DUPLO_PITCH = 40;
+export const PLATE_HEIGHT_LDU = 8;
+export const BRICK_HEIGHT_LDU = 24;
+export const BASEPLATE_HEIGHT_LDU = 3.25;
+export const STUD_DIAMETER_LDU = 12;
+export const STUD_HEIGHT_LDU = 4.25;
+export const HOLLOW_STUD_BORE_LDU = 8;
+export const TECHNIC_HOLE_DIAMETER_LDU = 12;
+export const TECHNIC_HOLE_CENTER_LDU = 14;
+export const BAR_DIAMETER_LDU = 8;
+export const WHEEL_PIN_DIAMETER_LDU = 5;
+export const ANTI_STUD_DEPTH = 20;
+export const MAX_EXTRACTION_DEPTH = 32;
+export const MAX_PRIMITIVE_INSTANCES = 24000;
+export const SNAP_TOLERANCE_SYSTEM_LDU = 10;
+export const SNAP_TOLERANCE_DUPLO_LDU = 14;
 
 type PrimitiveClass =
   | 'stud'
+  | 'hollow_stud'
+  | 'anti_stud'
   | 'technic_hole'
+  | 'axle_hole'
   | 'clip'
   | 'hinge_socket'
-  | 'hinge_plug';
+  | 'hinge_plug'
+  | 'ball'
+  | 'ball_socket'
+  | 'wheel_pin'
+  | 'wheel_hole'
+  | 'duplo_stud'
+  | 'duplo_anti_stud'
+  | 'duplo_anti_stud_tube'
+  | 'duplo_train_pin'
+  | 'duplo_train_socket';
 
 interface BoundsLDU {
   min: THREE.Vector3;
@@ -59,6 +84,7 @@ export interface PairCompatibility {
   compatible: boolean;
   hybrid: boolean;
   seatOffsetLDU: number;
+  joint: ConnectorJoint;
 }
 
 export interface ConnectorTarget extends ConnectorAnchor {
@@ -71,6 +97,7 @@ export interface ConnectorAlignment {
   rotation: THREE.Euler;
   seatOffsetLDU: number;
   hybrid: boolean;
+  joint: ConnectorJoint;
 }
 
 export interface SnapResult {
@@ -85,6 +112,7 @@ export interface SnapResult {
   targetWorldNormal: THREE.Vector3;
   seatOffsetLDU?: number;
   hybrid?: boolean;
+  joint?: ConnectorJoint;
 }
 
 export interface SnapSearchOptions {
@@ -124,7 +152,7 @@ function partSignature(part: LegoPartDefinition): string {
   ].join('|');
 }
 
-function detectSystemScale(part: LegoPartDefinition): LegoSystemScale {
+export function detectSystemScale(part: LegoPartDefinition): LegoSystemScale {
   const text = `${part.id} ${part.name} ${part.category}`.toLowerCase();
   return /duplo|primo|quatro|explore|baby/.test(text) ? 'duplo' : 'system';
 }
@@ -160,6 +188,33 @@ function connectorId(kind: ConnectorKind, source: 'extracted' | 'inferred', inde
   return `${kind}_${source}_${index}`;
 }
 
+export function getConnectorJointClass(kind: ConnectorKind): ConnectorJoint {
+  switch (kind) {
+    case 'bar':
+    case 'clip':
+    case 'bar_hole':
+    case 'minifig_hand_grip':
+    case 'axle':
+    case 'axle_hole':
+      return 'cylindrical';
+    case 'technic_hole':
+    case 'technic_pin':
+      return 'frontal';
+    case 'towball':
+    case 'towball_socket':
+    case 'large_ball':
+    case 'large_ball_socket':
+      return 'spherical';
+    case 'hinge_socket':
+    case 'hinge_plug':
+      return 'hinge';
+    case 'generic_surface':
+      return 'surface';
+    default:
+      return 'frontal';
+  }
+}
+
 function makeConnector(
   kind: ConnectorKind,
   role: ConnectorRole,
@@ -172,7 +227,8 @@ function makeConnector(
   index: number,
   radiusLDU?: number,
   depthLDU?: number,
-  primitive?: string
+  primitive?: string,
+  slideLengthLDU?: number
 ): PartConnector {
   return {
     id: connectorId(kind, source, index),
@@ -186,48 +242,119 @@ function makeConnector(
     priority,
     radiusLDU,
     depthLDU,
-    seatOffsetLDU: role === 'socket' && depthLDU ? depthLDU : undefined,
+    seatOffsetLDU: 0,
+    slideLengthLDU,
+    joint: getConnectorJointClass(kind),
     primitive,
   };
 }
 
 function roleForKind(kind: ConnectorKind): ConnectorRole {
-  if (kind === 'stud' || kind === 'duplo_stud' || kind === 'technic_pin' || kind === 'axle' || kind === 'bar' || kind === 'hinge_plug') {
-    return 'plug';
+  switch (kind) {
+    case 'stud':
+    case 'duplo_stud':
+    case 'duplo_train_pin':
+    case 'technic_pin':
+    case 'axle':
+    case 'bar':
+    case 'wheel_pin':
+    case 'hinge_plug':
+    case 'minifig_neck_plug':
+    case 'minifig_arm_plug':
+    case 'minifig_hand_plug':
+    case 'minifig_hip_plug':
+    case 'minifig_hip_pin':
+    case 'towball':
+    case 'large_ball':
+      return 'plug';
+    case 'generic_surface':
+      return 'surface';
+    default:
+      return 'socket';
   }
-  if (kind === 'generic_surface') return 'surface';
-  if (kind === 'technic_hole' || kind === 'anti_stud' || kind === 'duplo_anti_stud' || kind === 'clip' || kind === 'hinge_socket') {
-    return 'socket';
-  }
-  return 'axis';
 }
 
 function priorityForKind(kind: ConnectorKind): number {
   if (kind === 'stud' || kind === 'anti_stud' || kind === 'duplo_stud' || kind === 'duplo_anti_stud') return 1;
+  if (kind === 'duplo_train_pin' || kind === 'duplo_train_socket') return 2;
+  if (kind.startsWith('minifig_')) return 2;
   if (kind === 'hinge_socket' || kind === 'hinge_plug') return 2;
-  if (kind === 'technic_hole' || kind === 'technic_pin' || kind === 'axle' || kind === 'bar') return 3;
-  if (kind === 'clip') return 4;
+  if (kind === 'technic_hole' || kind === 'technic_pin' || kind === 'axle' || kind === 'axle_hole') return 3;
+  if (kind === 'bar' || kind === 'bar_hole' || kind === 'clip' || kind === 'minifig_hand_grip') return 4;
+  if (kind === 'towball' || kind === 'towball_socket' || kind === 'large_ball' || kind === 'large_ball_socket') return 4;
+  if (kind === 'wheel_pin' || kind === 'wheel_hole') return 5;
   return 8;
 }
 
 function connectorRadius(kind: ConnectorKind): number | undefined {
-  if (kind === 'stud') return 6;
-  if (kind === 'anti_stud') return 8;
-  if (kind === 'duplo_stud') return 12;
-  if (kind === 'duplo_anti_stud') return 16;
-  if (kind === 'technic_hole') return 4;
-  if (kind === 'technic_pin' || kind === 'axle' || kind === 'bar') return 2;
-  if (kind === 'clip') return 3;
-  return undefined;
+  switch (kind) {
+    case 'stud':
+      return STUD_DIAMETER_LDU / 2;
+    case 'anti_stud':
+      return 8;
+    case 'duplo_stud':
+      return 12;
+    case 'duplo_anti_stud':
+      return 16;
+    case 'duplo_train_pin':
+    case 'duplo_train_socket':
+      return 8.5;
+    case 'technic_hole':
+      return TECHNIC_HOLE_DIAMETER_LDU / 2;
+    case 'axle_hole':
+      return 6;
+    case 'technic_pin':
+    case 'axle':
+      return 4;
+    case 'bar':
+    case 'bar_hole':
+    case 'clip':
+    case 'minifig_hand_grip':
+      return BAR_DIAMETER_LDU / 2;
+    case 'wheel_pin':
+    case 'wheel_hole':
+      return WHEEL_PIN_DIAMETER_LDU / 2;
+    case 'towball':
+    case 'towball_socket':
+      return 8;
+    case 'large_ball':
+    case 'large_ball_socket':
+      return 12.75;
+    default:
+      return undefined;
+  }
 }
 
 function connectorDepth(kind: ConnectorKind): number | undefined {
-  if (kind === 'stud' || kind === 'duplo_stud') return 4;
-  if (kind === 'anti_stud' || kind === 'duplo_anti_stud') return ANTI_STUD_DEPTH;
-  if (kind === 'technic_hole') return 20;
-  if (kind === 'technic_pin' || kind === 'axle' || kind === 'bar') return 20;
-  if (kind === 'clip') return 8;
-  return undefined;
+  switch (kind) {
+    case 'stud':
+    case 'duplo_stud':
+      return STUD_HEIGHT_LDU;
+    case 'anti_stud':
+    case 'duplo_anti_stud':
+      return ANTI_STUD_DEPTH;
+    case 'duplo_train_pin':
+      return 11;
+    case 'duplo_train_socket':
+      return 24;
+    case 'technic_hole':
+      return 10;
+    case 'axle_hole':
+      return 4;
+    case 'technic_pin':
+    case 'axle':
+      return 24;
+    case 'bar':
+    case 'bar_hole':
+    case 'clip':
+    case 'minifig_hand_grip':
+      return BAR_DIAMETER_LDU;
+    case 'wheel_pin':
+    case 'wheel_hole':
+      return 6;
+    default:
+      return undefined;
+  }
 }
 
 function primitiveBaseName(fileName: string): string {
@@ -241,18 +368,37 @@ function primitiveBaseName(fileName: string): string {
   );
 }
 
-function isDuploStudPrimitive(fileName: string): boolean {
-  return /^stud(7|8|20)\b/.test(primitiveBaseName(fileName));
-}
-
 function classifyPrimitive(fileName: string): PrimitiveClass | null {
   const base = primitiveBaseName(fileName);
-
   if (!base) return null;
-  if (/stud/.test(base)) return 'stud';
-  if (/(peghole|beamhole|connhole|axlehole|axl\d*hol|npeghol|dnpeghol)/.test(base)) {
-    return 'technic_hole';
+
+  if (base === 'stud4' || base.startsWith('stud4') || /(^|-)stud4/.test(base)) {
+    return 'anti_stud';
   }
+  if (
+    /^stud3a?$/.test(base) ||
+    base.startsWith('stud12') ||
+    base.startsWith('stud16') ||
+    base === 'stud18a' ||
+    base.startsWith('stud21') ||
+    base.startsWith('stud22') ||
+    base.startsWith('stud23')
+  ) {
+    return 'anti_stud';
+  }
+  if (base === 'stud11' || base === 'stud27' || base === 'stud27a') {
+    return 'duplo_anti_stud_tube';
+  }
+  if (base === 'stud8s2') return null;
+  if (/^stud8/.test(base)) return 'duplo_anti_stud_tube';
+  if (base === 'duplopin') return 'duplo_train_pin';
+  if (base === 'duplohol') return 'duplo_train_socket';
+  if (base === 'dsnappin') return 'duplo_stud';
+  if (/^stud(7|20)/.test(base)) return 'duplo_stud';
+  if (base.startsWith('stud2') || base === 'stud15') return 'hollow_stud';
+  if (base.startsWith('stud')) return 'stud';
+  if (base === 'peghole') return 'technic_hole';
+  if (base.startsWith('axlehol')) return 'axle_hole';
   if (base.startsWith('clip')) return 'clip';
   if (
     base.startsWith('dhingesocket') ||
@@ -262,7 +408,17 @@ function classifyPrimitive(fileName: string): PrimitiveClass | null {
     return 'hinge_socket';
   }
   if (base.startsWith('dhingepin') || base.startsWith('ddoorhingepin')) return 'hinge_plug';
+  if (base.startsWith('joint8socket')) return 'ball_socket';
+  if (base === 'joint8ball' || base === '8-8sphe' || base === '4-4sphe' || base.endsWith('-8sphe')) {
+    return 'ball';
+  }
+  if (base.startsWith('wpinhol')) return 'wheel_hole';
+  if (base.startsWith('wpin')) return 'wheel_pin';
   return null;
+}
+
+function isDuploStudPrimitive(fileName: string): boolean {
+  return /^stud(7|8|20)/.test(primitiveBaseName(fileName));
 }
 
 function readLineNumbers(tokens: string[], start: number, count: number): number[] {
@@ -275,113 +431,12 @@ function readLineNumbers(tokens: string[], start: number, count: number): number
   return values;
 }
 
-function expandBounds(bounds: { min: THREE.Vector3; max: THREE.Vector3 }, point: THREE.Vector3): void {
+function expandBounds(bounds: BoundsLDU, point: THREE.Vector3): void {
   bounds.min.min(point);
   bounds.max.max(point);
 }
 
-function parsePrimitiveTree(
-  rootPath: string,
-  rootText: string,
-  files: Map<string, string>
-): ParsedPrimitiveTree {
-  const instances: PrimitiveInstance[] = [];
-  const bounds = {
-    min: new THREE.Vector3(Infinity, Infinity, Infinity),
-    max: new THREE.Vector3(-Infinity, -Infinity, -Infinity),
-  };
-
-  const visit = (
-    currentPath: string,
-    currentText: string,
-    parentMatrix: THREE.Matrix4,
-    collectConnectors: boolean,
-    depth: number,
-    stack: Set<string>
-  ) => {
-    if (depth > MAX_EXTRACTION_DEPTH || stack.has(currentPath)) return;
-    if (instances.length > MAX_PRIMITIVE_INSTANCES) return;
-
-    stack.add(currentPath);
-    const lines = currentText.split(/\r?\n/);
-
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith('0')) continue;
-
-      const tokens = line.split(/\s+/);
-      const type = tokens[0];
-
-      if (type === '1') {
-        if (tokens.length < 15) continue;
-
-        const transform = readLineNumbers(tokens, 2, 12);
-        if (transform.length !== 12) continue;
-
-        const fileName = tokens.slice(14).join(' ');
-        const childPath = resolveLDrawPath(fileName, currentPath);
-        if (!childPath) continue;
-
-        const childText = files.get(childPath);
-        if (!childText) continue;
-
-        const localMatrix = new THREE.Matrix4().set(
-          transform[3], transform[4], transform[5], transform[0],
-          transform[6], transform[7], transform[8], transform[1],
-          transform[9], transform[10], transform[11], transform[2],
-          0, 0, 0, 1
-        );
-
-        const childMatrix = new THREE.Matrix4().multiplyMatrices(parentMatrix, localMatrix);
-        const primitive = classifyPrimitive(fileName);
-
-        if (primitive && collectConnectors) {
-          instances.push({ matrix: childMatrix.clone(), primitive, path: childPath });
-        }
-
-        visit(childPath, childText, childMatrix, collectConnectors && !primitive, depth + 1, stack);
-        continue;
-      }
-
-      if (type !== '2' && type !== '3' && type !== '4' && type !== '5') continue;
-
-      const vertexCount = type === '2' ? 2 : type === '3' ? 3 : 4;
-      const values = readLineNumbers(tokens, 2, vertexCount * 3);
-      if (values.length !== vertexCount * 3) continue;
-
-      for (let i = 0; i < vertexCount; i++) {
-        const point = new THREE.Vector3(
-          values[i * 3],
-          values[i * 3 + 1],
-          values[i * 3 + 2]
-        ).applyMatrix4(parentMatrix);
-        expandBounds(bounds, point);
-      }
-    }
-
-    stack.delete(currentPath);
-  };
-
-  const rootPrimitive = classifyPrimitive(rootPath);
-  visit(rootPath, rootText, new THREE.Matrix4(), !rootPrimitive, 0, new Set());
-
-  const hasBounds = Number.isFinite(bounds.min.x) && Number.isFinite(bounds.max.x);
-  return {
-    instances,
-    yMax: Number.isFinite(bounds.max.y) ? bounds.max.y : 0,
-    bounds: hasBounds
-      ? { min: bounds.min.clone(), max: bounds.max.clone() }
-      : null,
-  };
-}
-
-const primitiveBoundsCache = new Map<string, BoundsLDU | null>();
-
-function transformBounds(
-  bounds: BoundsLDU,
-  matrix: THREE.Matrix4,
-  target: BoundsLDU
-): void {
+function transformBounds(bounds: BoundsLDU, matrix: THREE.Matrix4, target: BoundsLDU): void {
   for (let ix = 0; ix < 2; ix++) {
     for (let iy = 0; iy < 2; iy++) {
       for (let iz = 0; iz < 2; iz++) {
@@ -395,6 +450,8 @@ function transformBounds(
     }
   }
 }
+
+const primitiveBoundsCache = new Map<string, BoundsLDU | null>();
 
 function getPrimitiveBounds(
   path: string,
@@ -462,6 +519,114 @@ function getPrimitiveBounds(
   return result;
 }
 
+function parsePrimitiveTree(
+  rootPath: string,
+  rootText: string,
+  files: Map<string, string>
+): ParsedPrimitiveTree {
+  const instances: PrimitiveInstance[] = [];
+  const bounds: BoundsLDU = {
+    min: new THREE.Vector3(Infinity, Infinity, Infinity),
+    max: new THREE.Vector3(-Infinity, -Infinity, -Infinity),
+  };
+
+  const visit = (
+    currentPath: string,
+    currentText: string,
+    parentMatrix: THREE.Matrix4,
+    collectConnectors: boolean,
+    depth: number,
+    stack: Set<string>
+  ) => {
+    if (depth > MAX_EXTRACTION_DEPTH || stack.has(currentPath)) return;
+    if (instances.length > MAX_PRIMITIVE_INSTANCES) return;
+
+    stack.add(currentPath);
+    const lines = currentText.split(/\r?\n/);
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('0')) continue;
+
+      const tokens = line.split(/\s+/);
+      const type = tokens[0];
+
+      if (type === '1') {
+        if (tokens.length < 15) continue;
+
+        const transform = readLineNumbers(tokens, 2, 12);
+        if (transform.length !== 12) continue;
+
+        const fileName = tokens.slice(14).join(' ');
+        const childPath = resolveLDrawPath(fileName, currentPath);
+        if (!childPath) continue;
+
+        const childText = files.get(childPath);
+        if (!childText) continue;
+
+        const localMatrix = new THREE.Matrix4().set(
+          transform[3], transform[4], transform[5], transform[0],
+          transform[6], transform[7], transform[8], transform[1],
+          transform[9], transform[10], transform[11], transform[2],
+          0, 0, 0, 1
+        );
+
+        const childMatrix = new THREE.Matrix4().multiplyMatrices(parentMatrix, localMatrix);
+        const primitive = classifyPrimitive(fileName);
+
+        if (primitive) {
+          const primitiveBounds = getPrimitiveBounds(childPath, files);
+          if (primitiveBounds) {
+            transformBounds(primitiveBounds, childMatrix, bounds);
+          }
+          if (collectConnectors) {
+            instances.push({ matrix: childMatrix.clone(), primitive, path: childPath });
+          }
+          continue;
+        }
+
+        visit(childPath, childText, childMatrix, collectConnectors, depth + 1, stack);
+        continue;
+      }
+
+      if (type !== '2' && type !== '3' && type !== '4' && type !== '5') continue;
+
+      const vertexCount = type === '2' ? 2 : type === '3' ? 3 : 4;
+      const values = readLineNumbers(tokens, 2, vertexCount * 3);
+      if (values.length !== vertexCount * 3) continue;
+
+      for (let i = 0; i < vertexCount; i++) {
+        const point = new THREE.Vector3(
+          values[i * 3],
+          values[i * 3 + 1],
+          values[i * 3 + 2]
+        ).applyMatrix4(parentMatrix);
+        expandBounds(bounds, point);
+      }
+    }
+
+    stack.delete(currentPath);
+  };
+
+  const rootPrimitive = classifyPrimitive(rootPath);
+  if (rootPrimitive) {
+    const rootBounds = getPrimitiveBounds(rootPath, files);
+    if (rootBounds) transformBounds(rootBounds, new THREE.Matrix4(), bounds);
+    instances.push({ matrix: new THREE.Matrix4(), primitive: rootPrimitive, path: rootPath });
+  } else {
+    visit(rootPath, rootText, new THREE.Matrix4(), true, 0, new Set());
+  }
+
+  const hasBounds = Number.isFinite(bounds.min.x) && Number.isFinite(bounds.max.x);
+  return {
+    instances,
+    yMax: Number.isFinite(bounds.max.y) ? bounds.max.y : 0,
+    bounds: hasBounds
+      ? { min: bounds.min.clone(), max: bounds.max.clone() }
+      : null,
+  };
+}
+
 function ldrawBoundsToBlocchi(bounds: BoundsLDU, yMax: number): BoundsLDU {
   return {
     min: new THREE.Vector3(bounds.min.x, yMax - bounds.max.y, -bounds.max.z),
@@ -469,200 +634,717 @@ function ldrawBoundsToBlocchi(bounds: BoundsLDU, yMax: number): BoundsLDU {
   };
 }
 
-function projectedExtentLDU(normal: THREE.Vector3, bounds: BoundsLDU): number {
+function isAtPartSurface(
+  position: THREE.Vector3,
+  normal: THREE.Vector3,
+  bounds: BoundsLDU,
+  tolerance: number = 5
+): boolean {
+  const absolute = new THREE.Vector3(Math.abs(normal.x), Math.abs(normal.y), Math.abs(normal.z));
+  let axis: 'x' | 'y' | 'z' = 'y';
+  if (absolute.x >= absolute.y && absolute.x >= absolute.z) axis = 'x';
+  else if (absolute.z >= absolute.y && absolute.z >= absolute.x) axis = 'z';
+
+  const coordinate = position[axis];
   return (
-    Math.abs(normal.x) * (bounds.max.x - bounds.min.x) +
-    Math.abs(normal.y) * (bounds.max.y - bounds.min.y) +
-    Math.abs(normal.z) * (bounds.max.z - bounds.min.z)
+    Math.abs(coordinate - bounds.min[axis]) <= tolerance ||
+    Math.abs(coordinate - bounds.max[axis]) <= tolerance
   );
 }
 
-function studKindFor(
-  primitivePath: string,
-  normal: THREE.Vector3,
-  systemScale: LegoSystemScale
-): ConnectorKind {
-  const isDuplo = systemScale === 'duplo' || isDuploStudPrimitive(primitivePath);
-  const facesDown = normal.y < -0.5;
-  if (isDuplo) return facesDown ? 'duplo_anti_stud' : 'duplo_stud';
-  return facesDown ? 'anti_stud' : 'stud';
+function isSurfaceConnector(kind: ConnectorKind): boolean {
+  return (
+    kind === 'stud' ||
+    kind === 'anti_stud' ||
+    kind === 'duplo_stud' ||
+    kind === 'duplo_anti_stud' ||
+    kind === 'technic_hole' ||
+    kind === 'axle_hole'
+  );
 }
 
-function extractedConnectorFromPrimitive(
+function isBallPart(part: LegoPartDefinition): boolean {
+  return /ball|joint|tow|socket|creature|animal|droid/i.test(`${part.name} ${part.category}`);
+}
+
+function isWheelPart(part: LegoPartDefinition): boolean {
+  return /wheel|rim|tyre|tire|hub|axle/i.test(`${part.name} ${part.category}`);
+}
+
+function hingePrimitiveLocalPosition(base: string): THREE.Vector3 {
+  if (base.startsWith('dhingesocket')) return new THREE.Vector3(24.1, 0, 0);
+  if (base.startsWith('dhingepin')) return new THREE.Vector3(20, 0, 0);
+  return new THREE.Vector3();
+}
+
+function ballSocketLocalPositions(base: string): THREE.Vector3[] {
+  if (base === 'joint8socket1') return [new THREE.Vector3(0, 0, 9)];
+  if (base === 'joint8socket2') return [new THREE.Vector3(0, 10, 0), new THREE.Vector3(0, -10, 0)];
+  if (base === 'joint8socket3') return [new THREE.Vector3(0, 7.75, 0), new THREE.Vector3(0, -7.75, 0)];
+  return [new THREE.Vector3()];
+}
+
+function extractedConnectorsFromPrimitive(
   instance: PrimitiveInstance,
+  part: LegoPartDefinition,
   yMax: number,
   systemScale: LegoSystemScale,
   partBounds: BoundsLDU | null,
   files: Map<string, string>,
-  index: number
-): PartConnector {
-  const metrics = getPrimitiveBounds(instance.path, files);
-  let outwardLDraw = new THREE.Vector3(0, -1, 0);
-  let primitiveDepth = 4;
-
-  if (metrics && instance.primitive === 'stud') {
-    const negativeSide = Math.abs(metrics.min.y) >= Math.abs(metrics.max.y);
-    outwardLDraw = new THREE.Vector3(0, negativeSide ? -1 : 1, 0);
-    primitiveDepth = Math.max(
-      0.1,
-      negativeSide ? Math.abs(metrics.min.y) : Math.abs(metrics.max.y)
-    );
-  }
-
-  const normalLDraw = outwardLDraw.clone().transformDirection(instance.matrix);
-  const normal = ldrawVectorToBlocchi(normalLDraw).normalize();
-
-  let kind: ConnectorKind = instance.primitive;
-  let position = new THREE.Vector3();
-  let axis = normal.clone();
-  let depth = connectorDepth(kind);
-
-  if (instance.primitive === 'stud') {
-    kind = studKindFor(instance.path, normal, systemScale);
-    const isSocket = kind === 'anti_stud' || kind === 'duplo_anti_stud';
-    const referenceLDraw = isSocket
-      ? outwardLDraw.clone().multiplyScalar(primitiveDepth)
-      : new THREE.Vector3();
-    position = ldrawPointToBlocchi(referenceLDraw.applyMatrix4(instance.matrix), yMax);
-    depth = connectorDepth(kind);
-  } else if (instance.primitive === 'technic_hole') {
-    const partExtent = partBounds
-      ? projectedExtentLDU(normal, partBounds)
-      : ANTI_STUD_DEPTH;
-    depth = Math.max(4, Math.min(20, partExtent));
-    position = ldrawPointToBlocchi(
-      new THREE.Vector3(0, 0, 0).applyMatrix4(instance.matrix),
-      yMax
-    );
-  } else if (instance.primitive === 'clip') {
-    const center = metrics
-      ? new THREE.Vector3()
-          .addVectors(metrics.min, metrics.max)
-          .multiplyScalar(0.5)
-      : new THREE.Vector3();
-    position = ldrawPointToBlocchi(center.applyMatrix4(instance.matrix), yMax);
-    depth = connectorDepth('clip');
-  } else {
-    const center = metrics
-      ? new THREE.Vector3()
-          .addVectors(metrics.min, metrics.max)
-          .multiplyScalar(0.5)
-      : new THREE.Vector3();
-    position = ldrawPointToBlocchi(center.applyMatrix4(instance.matrix), yMax);
-    axis = ldrawVectorToBlocchi(
-      new THREE.Vector3(1, 0, 0).transformDirection(instance.matrix)
-    ).normalize();
-  }
-
-  return makeConnector(
-    kind,
-    roleForKind(kind),
-    position,
-    normal,
-    axis,
-    systemScale,
-    'extracted',
-    priorityForKind(kind),
-    index,
-    connectorRadius(kind),
-    depth,
-    instance.path
-  );
-}
-
-function shouldAddAxialConnectors(part: LegoPartDefinition): ConnectorKind | null {
-  const name = part.name.toLowerCase();
-  if (/\b(connector|block|hub|holder|handle)\b/.test(name)) return null;
-  if (/\baxle\s+hole\b|\bpin\s+hole\b|\bhole\b/.test(name)) return null;
-  if (/^(technic\s+)?axle\b/.test(name)) return 'axle';
-  if (/^(technic\s+)?pin\b/.test(name)) return 'technic_pin';
-  if (/^(bar|rod|antenna)\b/.test(name)) return 'bar';
-  return null;
-}
-
-function buildAxialConnectorsFromBounds(
-  part: LegoPartDefinition,
-  bounds: BoundsLDU,
-  systemScale: LegoSystemScale,
   startIndex: number
 ): PartConnector[] {
-  const kind = shouldAddAxialConnectors(part);
-  if (!kind || part.isFlexible) return [];
+  const base = primitiveBaseName(instance.path);
+  const metrics = getPrimitiveBounds(instance.path, files);
+  const primitiveCenter = metrics
+    ? new THREE.Vector3().addVectors(metrics.min, metrics.max).multiplyScalar(0.5)
+    : new THREE.Vector3();
+  const localYAxis = new THREE.Vector3(0, 1, 0).transformDirection(instance.matrix).normalize();
+  const localNegativeYAxis = new THREE.Vector3(0, -1, 0)
+    .transformDirection(instance.matrix)
+    .normalize();
 
-  const size = new THREE.Vector3().subVectors(bounds.max, bounds.min);
-  const axes: Array<{ axis: THREE.Vector3; length: number }> = [
-    { axis: new THREE.Vector3(1, 0, 0), length: size.x },
-    { axis: new THREE.Vector3(0, 1, 0), length: size.y },
-    { axis: new THREE.Vector3(0, 0, 1), length: size.z },
-  ].sort((a, b) => b.length - a.length);
-
-  if (axes[0].length < 16 || axes[0].length < axes[1].length * 1.5) return [];
-
-  const axis = axes[0].axis;
-  const center = new THREE.Vector3().addVectors(bounds.min, bounds.max).multiplyScalar(0.5);
-  const depth = axes[0].length;
   const connectors: PartConnector[] = [];
+  let index = startIndex;
 
-  for (const sign of [-1, 1]) {
-    const outward = axis.clone().multiplyScalar(sign);
-    const position = center.clone().addScaledVector(axis, (sign * depth) / 2);
+  const add = (
+    kind: ConnectorKind,
+    localPositionLDraw: THREE.Vector3,
+    normalLDraw: THREE.Vector3,
+    axisLDraw: THREE.Vector3,
+    radius?: number,
+    depth?: number,
+    slideLength?: number
+  ) => {
+    const position = ldrawPointToBlocchi(
+      localPositionLDraw.clone().applyMatrix4(instance.matrix),
+      yMax
+    );
+    const normal = ldrawVectorToBlocchi(normalLDraw.clone().transformDirection(instance.matrix)).normalize();
+    const axis = ldrawVectorToBlocchi(axisLDraw.clone().transformDirection(instance.matrix)).normalize();
+
+    if (partBounds && isSurfaceConnector(kind) && !isAtPartSurface(position, normal, partBounds)) {
+      return;
+    }
+
     connectors.push(
       makeConnector(
         kind,
         roleForKind(kind),
         position,
-        outward,
-        outward,
+        normal,
+        axis,
         systemScale,
         'extracted',
         priorityForKind(kind),
-        startIndex + connectors.length,
-        connectorRadius(kind),
-        depth
+        index++,
+        radius ?? connectorRadius(kind),
+        depth ?? connectorDepth(kind),
+        instance.path,
+        slideLength
       )
     );
+  };
+
+  switch (instance.primitive) {
+    case 'stud': {
+      add('stud', new THREE.Vector3(), new THREE.Vector3(0, -1, 0), new THREE.Vector3(0, -1, 0));
+      break;
+    }
+    case 'hollow_stud': {
+      const position = ldrawPointToBlocchi(
+        new THREE.Vector3().applyMatrix4(instance.matrix),
+        yMax
+      );
+      const normal = ldrawVectorToBlocchi(localNegativeYAxis).normalize();
+      if (partBounds && !isAtPartSurface(position, normal, partBounds)) break;
+
+      connectors.push(
+        makeConnector(
+          'stud',
+          'plug',
+          position,
+          normal,
+          normal,
+          systemScale,
+          'extracted',
+          priorityForKind('stud'),
+          index++,
+          connectorRadius('stud'),
+          STUD_HEIGHT_LDU,
+          instance.path
+        )
+      );
+      connectors.push(
+        makeConnector(
+          'bar_hole',
+          'socket',
+          position,
+          normal,
+          normal,
+          systemScale,
+          'extracted',
+          priorityForKind('bar_hole'),
+          index++,
+          HOLLOW_STUD_BORE_LDU / 2,
+          STUD_HEIGHT_LDU,
+          instance.path,
+          STUD_HEIGHT_LDU
+        )
+      );
+      break;
+    }
+    case 'anti_stud': {
+      if (base === 'stud3' || base === 'stud3a') {
+        const normal = ldrawVectorToBlocchi(
+          new THREE.Vector3(0, -1, 0).transformDirection(instance.matrix)
+        ).normalize();
+
+        if (normal.y > 0.5) {
+          add('stud', new THREE.Vector3(), new THREE.Vector3(0, -1, 0), new THREE.Vector3(0, -1, 0));
+          break;
+        }
+
+        if (normal.y < -0.5) {
+          add(
+            'anti_stud',
+            new THREE.Vector3(0, -4, 0),
+            new THREE.Vector3(0, -1, 0),
+            new THREE.Vector3(0, -1, 0),
+            8,
+            ANTI_STUD_DEPTH
+          );
+          break;
+        }
+
+        const originPosition = ldrawPointToBlocchi(
+          new THREE.Vector3().applyMatrix4(instance.matrix),
+          yMax
+        );
+        const openingPosition = ldrawPointToBlocchi(
+          new THREE.Vector3(0, -4, 0).applyMatrix4(instance.matrix),
+          yMax
+        );
+        const originAtSurface =
+          !partBounds || isAtPartSurface(originPosition, normal, partBounds);
+        const openingAtSurface =
+          !partBounds || isAtPartSurface(openingPosition, normal, partBounds);
+
+        if (originAtSurface && !openingAtSurface) {
+          add('stud', new THREE.Vector3(), new THREE.Vector3(0, -1, 0), new THREE.Vector3(0, -1, 0));
+          break;
+        }
+      }
+
+      const originAnchored = base.startsWith('stud23');
+      add(
+        'anti_stud',
+        new THREE.Vector3(0, originAnchored ? 0 : -4, 0),
+        new THREE.Vector3(0, -1, 0),
+        new THREE.Vector3(0, -1, 0),
+        8,
+        ANTI_STUD_DEPTH
+      );
+      break;
+    }
+    case 'duplo_stud': {
+      add(
+        'duplo_stud',
+        new THREE.Vector3(),
+        new THREE.Vector3(0, -1, 0),
+        new THREE.Vector3(0, -1, 0),
+        12,
+        4.5
+      );
+      break;
+    }
+    case 'duplo_train_pin': {
+      add(
+        'duplo_train_pin',
+        new THREE.Vector3(),
+        new THREE.Vector3(0, 1, 0),
+        new THREE.Vector3(0, 1, 0),
+        8.5,
+        11
+      );
+      break;
+    }
+    case 'duplo_train_socket': {
+      add(
+        'duplo_train_socket',
+        new THREE.Vector3(),
+        new THREE.Vector3(0, -1, 0),
+        new THREE.Vector3(0, -1, 0),
+        8.5,
+        24
+      );
+      break;
+    }
+    case 'duplo_anti_stud': {
+      add(
+        'duplo_anti_stud',
+        new THREE.Vector3(),
+        new THREE.Vector3(0, 1, 0),
+        new THREE.Vector3(0, 1, 0),
+        16,
+        11
+      );
+      break;
+    }
+    case 'duplo_anti_stud_tube': {
+      const wideUnderside = base === 'stud11';
+      add(
+        'duplo_anti_stud',
+        new THREE.Vector3(0, wideUnderside ? -9 : -4, 0),
+        new THREE.Vector3(0, -1, 0),
+        new THREE.Vector3(0, -1, 0),
+        16,
+        wideUnderside ? 9 : 11
+      );
+      break;
+    }
+    case 'technic_hole': {
+      add(
+        'technic_hole',
+        new THREE.Vector3(),
+        new THREE.Vector3(0, -1, 0),
+        new THREE.Vector3(0, 1, 0),
+        TECHNIC_HOLE_DIAMETER_LDU / 2,
+        10
+      );
+      break;
+    }
+    case 'axle_hole': {
+      add(
+        'axle_hole',
+        new THREE.Vector3(),
+        new THREE.Vector3(0, -1, 0),
+        new THREE.Vector3(0, 1, 0),
+        6,
+        4
+      );
+      break;
+    }
+    case 'clip': {
+      add(
+        'clip',
+        new THREE.Vector3(),
+        localYAxis,
+        localYAxis,
+        connectorRadius('clip'),
+        connectorDepth('clip')
+      );
+      break;
+    }
+    case 'hinge_socket':
+    case 'hinge_plug': {
+      const kind: ConnectorKind =
+        instance.primitive === 'hinge_socket' ? 'hinge_socket' : 'hinge_plug';
+      add(
+        kind,
+        hingePrimitiveLocalPosition(base),
+        localYAxis,
+        localYAxis,
+        6,
+        8
+      );
+      break;
+    }
+    case 'ball': {
+      if (!isBallPart(part)) break;
+      const radius = metrics
+        ? Math.max(
+            metrics.max.x - metrics.min.x,
+            metrics.max.y - metrics.min.y,
+            metrics.max.z - metrics.min.z
+          ) / 2
+        : 8;
+      const kind: ConnectorKind = radius >= 10 ? 'large_ball' : 'towball';
+      add(kind, new THREE.Vector3(), localYAxis, localYAxis, radius, radius * 2);
+      break;
+    }
+    case 'ball_socket': {
+      if (!isBallPart(part)) break;
+      for (const position of ballSocketLocalPositions(base)) {
+        add(
+          'towball_socket',
+          position,
+          localYAxis,
+          localYAxis,
+          8,
+          8
+        );
+      }
+      break;
+    }
+    case 'wheel_pin': {
+      if (!isWheelPart(part)) break;
+      add(
+        'wheel_pin',
+        new THREE.Vector3(),
+        localYAxis,
+        localYAxis,
+        WHEEL_PIN_DIAMETER_LDU / 2,
+        6
+      );
+      break;
+    }
+    case 'wheel_hole': {
+      if (!isWheelPart(part)) break;
+      add(
+        'wheel_hole',
+        new THREE.Vector3(),
+        localNegativeYAxis,
+        localYAxis,
+        WHEEL_PIN_DIAMETER_LDU / 2,
+        6
+      );
+      break;
+    }
+    default:
+      break;
   }
 
+  void primitiveCenter;
   return connectors;
 }
 
-async function extractPartConnectors(part: LegoPartDefinition): Promise<PartConnector[]> {
-  const preload = await preloadLDrawPart(part.id);
-  const parsed = parsePrimitiveTree(preload.rootPath, preload.rootText, preload.files);
-  const yMax = parsed.yMax || part.lduSize.y;
-  const systemScale = parsed.instances.some((instance) =>
-    isDuploStudPrimitive(instance.path)
-  )
-    ? 'duplo'
-    : detectSystemScale(part);
-  const partBounds =
-    parsed.bounds && parsed.bounds.max.y > parsed.bounds.min.y
-      ? ldrawBoundsToBlocchi(parsed.bounds, yMax)
-      : null;
+interface RegistryConnector {
+  kind: ConnectorKind;
+  position: [number, number, number];
+  normal: [number, number, number];
+  axis?: [number, number, number];
+  radius?: number;
+  depth?: number;
+  slideLength?: number;
+  systemScale?: LegoSystemScale;
+}
 
-  const connectors = parsed.instances.map((instance, index) =>
-    extractedConnectorFromPrimitive(
-      instance,
-      yMax,
-      systemScale,
-      partBounds,
-      preload.files,
-      index
-    )
-  );
+const MINIFIG_PREFIXES = [
+  '973',
+  '970',
+  '3626',
+  '981',
+  '982',
+  '983',
+  '3815',
+  '3816',
+  '3817',
+  '3818',
+  '3819',
+  '3820',
+  '28621',
+];
 
-  if (partBounds) {
-    connectors.push(
-      ...buildAxialConnectorsFromBounds(
-        part,
-        partBounds,
-        systemScale,
-        connectors.length
-      )
-    );
+function isMinifigPart(part: LegoPartDefinition): boolean {
+  const key = partKey(part.id);
+  return MINIFIG_PREFIXES.some((prefix) => key.startsWith(prefix));
+}
+
+function isSystemBrickForHybrid(part?: LegoPartDefinition): boolean {
+  if (!part) return true;
+  if (part.dimensions.heightPlates < 3) return false;
+  if (Math.min(part.dimensions.studsX, part.dimensions.studsZ) < 2) return false;
+  const text = `${part.name} ${part.category}`.toLowerCase();
+  if (/baseplate|tile|plate|slope|round|curved/.test(text) && !/brick/.test(text)) return false;
+  return true;
+}
+
+function isDuploFigure(part?: LegoPartDefinition): boolean {
+  if (!part) return false;
+  return /duplo.*(figure|person|body|head|torso)|minifig/i.test(`${part.name} ${part.category}`);
+}
+
+function isBaseplate(part?: LegoPartDefinition): boolean {
+  if (!part) return false;
+  return /baseplate/i.test(`${part.name} ${part.category}`);
+}
+
+function isRoundedDuplo(part?: LegoPartDefinition): boolean {
+  if (!part) return false;
+  return /round|curved|corner|arch/i.test(part.name);
+}
+
+function isDuploOnSystemAllowed(duploPart?: LegoPartDefinition, systemPart?: LegoPartDefinition): boolean {
+  if (isDuploFigure(duploPart)) return false;
+  if (!systemPart) return true;
+  const text = `${systemPart.name} ${systemPart.category}`.toLowerCase();
+  if (!/brick|plate/.test(text)) return false;
+  if (isBaseplate(systemPart) && isRoundedDuplo(duploPart)) return false;
+  return true;
+}
+
+function registryConnectors(part: LegoPartDefinition): RegistryConnector[] {
+  const key = partKey(part.id);
+  const entries: RegistryConnector[] = [];
+  const add = (entry: RegistryConnector) => entries.push(entry);
+
+  if (key === '11090') {
+    add({
+      kind: 'clip',
+      position: [0, 30, 0],
+      normal: [0, 1, 0],
+      axis: [0, 1, 0],
+      radius: 4,
+      depth: 8,
+    });
+    add({
+      kind: 'bar_hole',
+      position: [0, 10, 0],
+      normal: [0, 1, 0],
+      axis: [0, 1, 0],
+      radius: 4,
+      depth: 10,
+      slideLength: 20,
+    });
   }
 
-  return dedupeConnectors(connectors);
+  if (key.startsWith('64567')) {
+    add({
+      kind: 'bar',
+      position: [0, 16.75, 0],
+      normal: [0, 1, 0],
+      axis: [0, 1, 0],
+      radius: 4,
+      depth: 13.5,
+      slideLength: 13.5,
+    });
+    add({
+      kind: 'bar_hole',
+      position: [0, 33, 0],
+      normal: [0, 1, 0],
+      axis: [0, 1, 0],
+      radius: 4,
+      depth: 4,
+    });
+    add({
+      kind: 'bar_hole',
+      position: [0, 7, 0],
+      normal: [0, -1, 0],
+      axis: [0, -1, 0],
+      radius: 4,
+      depth: 4,
+    });
+  }
+
+  if (key === '6628') {
+    add({
+      kind: 'technic_pin',
+      position: [0, 8, 0],
+      normal: [1, 0, 0],
+      axis: [1, 0, 0],
+      radius: 4,
+      depth: 24,
+    });
+    add({
+      kind: 'towball',
+      position: [-10, 8, 0],
+      normal: [0, 1, 0],
+      axis: [0, 1, 0],
+      radius: 8,
+      depth: 16,
+    });
+  }
+
+  if (key.startsWith('973')) {
+    add({
+      kind: 'minifig_neck_plug',
+      position: [0, 36, 0],
+      normal: [0, 1, 0],
+      axis: [0, 1, 0],
+      radius: 6,
+      depth: 8,
+    });
+    for (const sign of [-1, 1] as const) {
+      add({
+        kind: 'minifig_arm_socket',
+        position: [sign * 15.552, 23, 0],
+        normal: [sign * 0.986, 0.166, 0],
+        axis: [sign * 0.986, 0.166, 0],
+        radius: 4,
+        depth: 6,
+      });
+      add({
+        kind: 'minifig_torso_socket',
+        position: [sign * 10, 0, 0],
+        normal: [0, -1, 0],
+        axis: [0, -1, 0],
+        radius: 6,
+        depth: 11,
+      });
+    }
+  }
+
+  if (key.startsWith('3626') || key.startsWith('28621')) {
+    add({
+      kind: 'minifig_head_socket',
+      position: [0, 4, 0],
+      normal: [0, -1, 0],
+      axis: [0, -1, 0],
+      radius: 6,
+      depth: 8,
+    });
+  }
+
+  const combinedHipsLegs = key.startsWith('970c') || key.startsWith('3815c');
+
+  if (combinedHipsLegs) {
+    for (const sign of [-1, 1] as const) {
+      add({
+        kind: 'minifig_hip_plug',
+        position: [sign * 10, 40, 0],
+        normal: [0, 1, 0],
+        axis: [0, 1, 0],
+        radius: 6,
+        depth: 11,
+      });
+      add({
+        kind: 'anti_stud',
+        position: [sign * 10, 0, 0],
+        normal: [0, -1, 0],
+        axis: [0, -1, 0],
+        radius: 8,
+        depth: ANTI_STUD_DEPTH,
+      });
+    }
+  }
+
+  if ((key === '970' || key.startsWith('3815')) && !combinedHipsLegs) {
+    for (const sign of [-1, 1] as const) {
+      add({
+        kind: 'minifig_hip_plug',
+        position: [sign * 10, 21.74, 0],
+        normal: [0, 1, 0],
+        axis: [0, 1, 0],
+        radius: 6,
+        depth: 11,
+      });
+      add({
+        kind: 'minifig_hip_pin',
+        position: [sign * 10, 9.74, 0],
+        normal: [sign, 0, 0],
+        axis: [sign, 0, 0],
+        radius: 3,
+        depth: 6,
+      });
+    }
+  }
+
+  if (key.startsWith('3816')) {
+    add({
+      kind: 'minifig_leg_socket',
+      position: [-10, 28, 0],
+      normal: [1, 0, 0],
+      axis: [1, 0, 0],
+      radius: 3,
+      depth: 6,
+    });
+    add({
+      kind: 'anti_stud',
+      position: [-10, 0, 0],
+      normal: [0, -1, 0],
+      axis: [0, -1, 0],
+      radius: 8,
+      depth: ANTI_STUD_DEPTH,
+    });
+  }
+
+  if (key.startsWith('3817')) {
+    add({
+      kind: 'minifig_leg_socket',
+      position: [10, 28, 0],
+      normal: [-1, 0, 0],
+      axis: [-1, 0, 0],
+      radius: 3,
+      depth: 6,
+    });
+    add({
+      kind: 'anti_stud',
+      position: [10, 0, 0],
+      normal: [0, -1, 0],
+      axis: [0, -1, 0],
+      radius: 8,
+      depth: ANTI_STUD_DEPTH,
+    });
+  }
+
+  const armMirror =
+    key.startsWith('981') || key.startsWith('3819')
+      ? -1
+      : key.startsWith('982') || key.startsWith('3818')
+        ? 1
+        : 0;
+
+  if (armMirror !== 0) {
+    add({
+      kind: 'minifig_arm_plug',
+      position: [0, 22.44, 0],
+      normal: [armMirror, 0, 0],
+      axis: [armMirror, 0, 0],
+      radius: 3,
+      depth: 6,
+    });
+    add({
+      kind: 'minifig_wrist_socket',
+      position: [-armMirror * 5, 3.54, 9.9],
+      normal: [0, 0, 1],
+      axis: [0, 0, 1],
+      radius: 2.5,
+      depth: 6,
+    });
+  }
+
+  if (key.startsWith('983') || key.startsWith('3820')) {
+    add({
+      kind: 'minifig_hand_plug',
+      position: [0, 4.61, -13],
+      normal: [0, 0, -1],
+      axis: [0, 0, -1],
+      radius: 2.5,
+      depth: 4,
+    });
+    add({
+      kind: 'minifig_hand_grip',
+      position: [0, 0.108, 8.518],
+      normal: [0, 1, 0],
+      axis: [0, 1, 0],
+      radius: 4,
+      depth: 8,
+    });
+  }
+
+  return entries;
+}
+
+function isRegistryAuthoritative(part: LegoPartDefinition): boolean {
+  const key = partKey(part.id);
+  if (key === '11090' || key === '6628' || key === '3700') return true;
+  if (key.startsWith('64567')) return true;
+  if (isMinifigPart(part)) return true;
+  return registryConnectors(part).length > 0;
+}
+
+function buildRegistryConnectors(
+  part: LegoPartDefinition,
+  systemScale: LegoSystemScale,
+  startIndex: number
+): PartConnector[] {
+  return registryConnectors(part).map((entry, offset) =>
+    makeConnector(
+      entry.kind,
+      roleForKind(entry.kind),
+      new THREE.Vector3(...entry.position),
+      new THREE.Vector3(...entry.normal),
+      new THREE.Vector3(...(entry.axis ?? entry.normal)),
+      entry.systemScale ?? systemScale,
+      'extracted',
+      priorityForKind(entry.kind),
+      startIndex + offset,
+      entry.radius ?? connectorRadius(entry.kind),
+      entry.depth ?? connectorDepth(entry.kind),
+      'registry',
+      entry.slideLength
+    )
+  );
 }
 
 function connectorDistanceLDU(a: PartConnector, b: PartConnector): number {
@@ -673,6 +1355,15 @@ function sameDirection(a: [number, number, number], b: [number, number, number],
   return vec3(a).normalize().dot(vec3(b).normalize()) > threshold;
 }
 
+function isBallConnector(kind: ConnectorKind): boolean {
+  return (
+    kind === 'towball' ||
+    kind === 'towball_socket' ||
+    kind === 'large_ball' ||
+    kind === 'large_ball_socket'
+  );
+}
+
 function dedupeConnectors(connectors: PartConnector[]): PartConnector[] {
   const result: PartConnector[] = [];
 
@@ -681,7 +1372,8 @@ function dedupeConnectors(connectors: PartConnector[]): PartConnector[] {
       (existing) =>
         existing.kind === connector.kind &&
         connectorDistanceLDU(existing, connector) < 1.5 &&
-        sameDirection(existing.localNormal, connector.localNormal, 0.98)
+        (isBallConnector(connector.kind) ||
+          sameDirection(existing.localNormal, connector.localNormal, 0.98))
     );
 
     if (duplicateIndex < 0) {
@@ -690,7 +1382,15 @@ function dedupeConnectors(connectors: PartConnector[]): PartConnector[] {
     }
 
     const existing = result[duplicateIndex];
-    if (existing.source === 'inferred' && connector.source === 'extracted') {
+    const preferRegistry =
+      existing.source === 'extracted' &&
+      connector.source === 'extracted' &&
+      Boolean(existing.primitive) &&
+      !connector.primitive;
+    if (
+      preferRegistry ||
+      (existing.source === 'inferred' && connector.source === 'extracted')
+    ) {
       result[duplicateIndex] = connector;
     }
   }
@@ -700,8 +1400,12 @@ function dedupeConnectors(connectors: PartConnector[]): PartConnector[] {
 
 function mergeConnectors(
   extracted: PartConnector[],
-  inferred: PartConnector[]
+  inferred: PartConnector[],
+  authoritative: boolean
 ): PartConnector[] {
+  if (extracted.length === 0) return dedupeConnectors(inferred);
+  if (authoritative) return dedupeConnectors(extracted);
+
   const merged = [...extracted];
   const extractedKinds = new Set(extracted.map((connector) => connector.kind));
 
@@ -711,27 +1415,7 @@ function mergeConnectors(
       continue;
     }
 
-    if (
-      extractedKinds.has(connector.kind) &&
-      [
-        'stud',
-        'anti_stud',
-        'duplo_stud',
-        'duplo_anti_stud',
-        'technic_hole',
-        'technic_pin',
-        'axle',
-        'bar',
-        'clip',
-        'hinge_socket',
-        'hinge_plug',
-      ].includes(connector.kind)
-    ) {
-      // A extração LDraw é autoritativa para conectores estruturais. A inferência
-      // só preenche tipos ausentes (ex.: pinos/axles), evitando studs/furos falsos.
-      continue;
-    }
-
+    if (extractedKinds.has(connector.kind)) continue;
     merged.push(connector);
   }
 
@@ -763,6 +1447,7 @@ function surfaceGrid(nx: number, nz: number, pitch: number): Array<[number, numb
 
 function inferConnectors(part: LegoPartDefinition): PartConnector[] {
   if (part.isFlexible) return [];
+  if (isRegistryAuthoritative(part)) return [];
 
   const scale = detectSystemScale(part);
   const isDuplo = scale === 'duplo';
@@ -771,12 +1456,16 @@ function inferConnectors(part: LegoPartDefinition): PartConnector[] {
   const nx = Math.max(1, Math.round(size.x / pitch));
   const nz = Math.max(1, Math.round(size.z / pitch));
   const height = Math.max(4, size.y);
-  const isTile = /tile|smooth/i.test(`${part.name} ${part.category}`);
-  const isTechnic = /technic|beam|connector|ø4\.85|hole/i.test(`${part.name} ${part.category}`);
-  const isPin = /\bpin\b/i.test(part.name);
-  const isAxle = /\baxle\b/i.test(part.name);
+  const text = `${part.name} ${part.category}`.toLowerCase();
+  const isTile = /tile|smooth|flat tile/.test(text);
+  const isBase = /baseplate/.test(text);
+  const isTechnic = /technic|beam|connector|ø4\.85|hole/.test(text);
+  const isPin = /\bpin\b/.test(part.name.toLowerCase());
+  const isAxle = /\baxle\b/.test(part.name.toLowerCase());
   const isBar = /\bbar\b|\brod\b|antenna/i.test(part.name);
-  const isBeam = /beam/i.test(`${part.name} ${part.category}`);
+  const isBeam = /beam/.test(text);
+  const isWheelPin = /wheel pin|axle pin/i.test(part.name);
+  const isWheelHole = /wheel.*(hole|hub)|rim/i.test(part.name);
 
   const studKind: ConnectorKind = isDuplo ? 'duplo_stud' : 'stud';
   const antiKind: ConnectorKind = isDuplo ? 'duplo_anti_stud' : 'anti_stud';
@@ -788,7 +1477,8 @@ function inferConnectors(part: LegoPartDefinition): PartConnector[] {
     position: THREE.Vector3,
     normal: THREE.Vector3,
     axis: THREE.Vector3 = normal,
-    priority: number = priorityForKind(kind)
+    priority: number = priorityForKind(kind),
+    slideLength?: number
   ) => {
     connectors.push(
       makeConnector(
@@ -802,31 +1492,32 @@ function inferConnectors(part: LegoPartDefinition): PartConnector[] {
         priority,
         index++,
         connectorRadius(kind),
-        connectorDepth(kind)
+        connectorDepth(kind),
+        undefined,
+        slideLength
       )
     );
   };
 
-  if (part.hasStuds && !isPin && !isAxle && !isBar) {
+  if (part.hasStuds && !isPin && !isAxle && !isBar && !isWheelPin && !isWheelHole && !isTile) {
     for (let ix = 0; ix < nx; ix++) {
       for (let iz = 0; iz < nz; iz++) {
         const x = (ix - (nx - 1) / 2) * pitch;
         const z = (iz - (nz - 1) / 2) * pitch;
-        add(
-          studKind,
-          new THREE.Vector3(x, height, z),
-          new THREE.Vector3(0, 1, 0)
-        );
+        add(studKind, new THREE.Vector3(x, height, z), new THREE.Vector3(0, 1, 0));
       }
     }
   }
 
   const shouldInferAntiStuds =
     !isTile &&
+    !isBase &&
     !isPin &&
     !isAxle &&
     !isBar &&
-    (part.hasStuds || isTechnic || /brick|plate|baseplate/i.test(`${part.name} ${part.category}`));
+    !isWheelPin &&
+    !isWheelHole &&
+    (part.hasStuds || isTechnic || /brick|plate|technic/i.test(text));
 
   if (shouldInferAntiStuds) {
     const positions: Array<[number, number]> = [];
@@ -852,40 +1543,25 @@ function inferConnectors(part: LegoPartDefinition): PartConnector[] {
     }
 
     for (const [x, z] of positions) {
-      add(
-        antiKind,
-        new THREE.Vector3(x, 0, z),
-        new THREE.Vector3(0, -1, 0)
-      );
+      add(antiKind, new THREE.Vector3(x, 0, z), new THREE.Vector3(0, -1, 0));
     }
   }
 
-  if (!isPin && !isAxle && !isBar) {
+  if (!isPin && !isAxle && !isBar && !isWheelPin && !isWheelHole) {
     for (const [x, z] of surfaceGrid(nx, nz, pitch)) {
-      add(
-        'generic_surface',
-        new THREE.Vector3(x, height, z),
-        new THREE.Vector3(0, 1, 0),
-        undefined,
-        9
-      );
-      add(
-        'generic_surface',
-        new THREE.Vector3(x, 0, z),
-        new THREE.Vector3(0, -1, 0),
-        undefined,
-        9
-      );
+      add('generic_surface', new THREE.Vector3(x, height, z), new THREE.Vector3(0, 1, 0), undefined, 9);
+      add('generic_surface', new THREE.Vector3(x, 0, z), new THREE.Vector3(0, -1, 0), undefined, 9);
     }
   }
 
-  if (isTechnic && !isPin && !isAxle && !isBar) {
+  if (isTechnic && !isPin && !isAxle && !isBar && !isWheelPin && !isWheelHole) {
     const longAxis = size.x >= size.z ? 'x' : 'z';
     const longLength = longAxis === 'x' ? size.x : size.z;
     const shortLength = longAxis === 'x' ? size.z : size.x;
     const stations = isBeam
       ? Math.max(1, Math.round(longLength / pitch))
       : Math.max(1, Math.round(longLength / pitch) - 1);
+    const holeY = Math.min(height - 4, Math.max(4, height / 2 + 2));
 
     for (let i = 0; i < stations; i++) {
       const station = (i - (stations - 1) / 2) * pitch;
@@ -893,39 +1569,61 @@ function inferConnectors(part: LegoPartDefinition): PartConnector[] {
         for (const sign of [-1, 1]) {
           add(
             'technic_hole',
-            new THREE.Vector3(station, height / 2, (sign * shortLength) / 2),
-            new THREE.Vector3(0, 0, sign)
+            new THREE.Vector3(station, holeY, (sign * shortLength) / 2),
+            new THREE.Vector3(0, 0, sign),
+            new THREE.Vector3(0, 0, -sign)
           );
         }
       } else {
         for (const sign of [-1, 1]) {
           add(
             'technic_hole',
-            new THREE.Vector3((sign * shortLength) / 2, height / 2, station),
-            new THREE.Vector3(sign, 0, 0)
+            new THREE.Vector3((sign * shortLength) / 2, holeY, station),
+            new THREE.Vector3(sign, 0, 0),
+            new THREE.Vector3(-sign, 0, 0)
           );
         }
       }
     }
   }
 
-  if (isPin || isAxle || isBar) {
-    const kind: ConnectorKind = isPin ? 'technic_pin' : isAxle ? 'axle' : 'bar';
-    const dimensions: Array<[number, number, number]> = [
-      [size.x, 1, 0],
-      [size.y, 0, 1],
-      [size.z, 0, 0],
+  if (isWheelPin || isWheelHole) {
+    const dimensions: Array<[number, number, number, number]> = [
+      [size.x, 1, 0, 0],
+      [size.y, 0, 1, 0],
+      [size.z, 0, 0, 1],
     ];
     dimensions.sort((a, b) => b[0] - a[0]);
-    const [length, axisX, axisY] = dimensions[0];
-    const axis = new THREE.Vector3(axisX, axisY, 0);
+    const [length, axisX, axisY, axisZ] = dimensions[0];
+    const axis = new THREE.Vector3(axisX, axisY, axisZ);
+    const center = new THREE.Vector3();
+    add(
+      isWheelPin ? 'wheel_pin' : 'wheel_hole',
+      center,
+      axis,
+      axis,
+      priorityForKind(isWheelPin ? 'wheel_pin' : 'wheel_hole'),
+      length
+    );
+  } else if (isPin || isAxle || isBar) {
+    const kind: ConnectorKind = isPin ? 'technic_pin' : isAxle ? 'axle' : 'bar';
+    const dimensions: Array<[number, number, number, number]> = [
+      [size.x, 1, 0, 0],
+      [size.y, 0, 1, 0],
+      [size.z, 0, 0, 1],
+    ];
+    dimensions.sort((a, b) => b[0] - a[0]);
+    const [length, axisX, axisY, axisZ] = dimensions[0];
+    const axis = new THREE.Vector3(axisX, axisY, axisZ);
     if (axis.lengthSq() < 1e-6) axis.set(0, 0, 1);
-
-    for (const sign of [-1, 1]) {
-      const outward = axis.clone().multiplyScalar(sign);
-      const position = outward.clone().multiplyScalar(length / 2);
-      add(kind, position, outward, outward);
-    }
+    add(
+      kind,
+      new THREE.Vector3(),
+      axis,
+      axis,
+      priorityForKind(kind),
+      kind === 'bar' || kind === 'axle' ? length : undefined
+    );
   }
 
   if (part.id === '3937') {
@@ -951,6 +1649,55 @@ function inferConnectors(part: LegoPartDefinition): PartConnector[] {
   return dedupeConnectors(connectors);
 }
 
+async function extractPartConnectors(part: LegoPartDefinition): Promise<PartConnector[]> {
+  const preload = await preloadLDrawPart(part.id);
+  const parsed = parsePrimitiveTree(preload.rootPath, preload.rootText, preload.files);
+  const yMax = parsed.yMax || part.lduSize.y;
+  const systemScale = parsed.instances.some((instance) => isDuploStudPrimitive(instance.path))
+    ? 'duplo'
+    : detectSystemScale(part);
+  const partBounds =
+    parsed.bounds && parsed.bounds.max.y > parsed.bounds.min.y
+      ? ldrawBoundsToBlocchi(parsed.bounds, yMax)
+      : null;
+
+  const connectors: PartConnector[] = [];
+  for (const instance of parsed.instances) {
+    connectors.push(
+      ...extractedConnectorsFromPrimitive(
+        instance,
+        part,
+        yMax,
+        systemScale,
+        partBounds,
+        preload.files,
+        connectors.length
+      )
+    );
+  }
+
+  connectors.push(...buildRegistryConnectors(part, systemScale, connectors.length));
+  const studTops = connectors.filter(
+    (connector) =>
+      connector.kind === 'stud' &&
+      connector.source === 'extracted' &&
+      !connector.primitive?.includes('stud3')
+  );
+  const filtered = connectors.filter((connector) => {
+    if (!connector.primitive?.includes('stud3')) return true;
+    if (connector.kind !== 'stud' && connector.kind !== 'anti_stud') return true;
+    return !studTops.some(
+      (stud) =>
+        Math.hypot(
+          connector.localPosition[0] - stud.localPosition[0],
+          connector.localPosition[2] - stud.localPosition[2]
+        ) < 1.5 &&
+        Math.abs(connector.localPosition[1] - stud.localPosition[1]) < 1.5
+    );
+  });
+  return dedupeConnectors(filtered);
+}
+
 function getCachedConnectors(part: LegoPartDefinition): PartConnector[] {
   const key = partKey(part.id);
   const signature = partSignature(part);
@@ -961,7 +1708,11 @@ function getCachedConnectors(part: LegoPartDefinition): PartConnector[] {
   }
 
   if (cached?.extracted) {
-    const connectors = mergeConnectors(cached.extracted, inferConnectors(part));
+    const connectors = mergeConnectors(
+      cached.extracted,
+      inferConnectors(part),
+      isRegistryAuthoritative(part)
+    );
     connectorCache.set(key, { signature, connectors, extracted: cached.extracted });
     return connectors;
   }
@@ -996,7 +1747,11 @@ export async function ensurePartConnectors(partId: string): Promise<void> {
       const extracted = await extractPartConnectors(part);
       const currentPart = getPartDefinitionOrFallback(partId);
       const currentSignature = partSignature(currentPart);
-      const connectors = mergeConnectors(extracted, inferConnectors(currentPart));
+      const connectors = mergeConnectors(
+        extracted,
+        inferConnectors(currentPart),
+        isRegistryAuthoritative(currentPart)
+      );
       connectorCache.set(key, {
         signature: currentSignature,
         connectors,
@@ -1024,87 +1779,264 @@ export async function ensurePartConnectorsForBricks(bricks: PlacedBrick[]): Prom
 }
 
 const COMPATIBILITY: Record<ConnectorKind, ConnectorKind[]> = {
-  stud: ['anti_stud', 'technic_hole', 'generic_surface'],
-  anti_stud: ['stud', 'generic_surface'],
-  duplo_stud: ['duplo_anti_stud', 'generic_surface'],
-  duplo_anti_stud: ['duplo_stud', 'generic_surface'],
-  technic_hole: ['stud', 'technic_pin', 'axle', 'bar'],
+  stud: ['anti_stud', 'duplo_anti_stud'],
+  anti_stud: ['stud', 'duplo_stud'],
+  duplo_stud: ['duplo_anti_stud', 'anti_stud'],
+  duplo_anti_stud: ['duplo_stud', 'stud'],
+  duplo_train_pin: ['duplo_train_socket'],
+  duplo_train_socket: ['duplo_train_pin'],
+  technic_hole: ['technic_pin'],
   technic_pin: ['technic_hole'],
-  axle: ['technic_hole'],
-  bar: ['clip', 'technic_hole'],
+  axle: ['axle_hole', 'technic_hole'],
+  axle_hole: ['axle'],
+  bar: ['clip', 'bar_hole', 'minifig_hand_grip'],
   clip: ['bar'],
+  bar_hole: ['bar'],
+  towball: ['towball_socket'],
+  towball_socket: ['towball'],
+  large_ball: ['large_ball_socket'],
+  large_ball_socket: ['large_ball'],
+  wheel_pin: ['wheel_hole'],
+  wheel_hole: ['wheel_pin'],
   hinge_socket: ['hinge_plug'],
   hinge_plug: ['hinge_socket'],
-  generic_surface: [
-    'stud',
-    'anti_stud',
-    'duplo_stud',
-    'duplo_anti_stud',
-    'generic_surface',
-  ],
+  minifig_neck_plug: ['minifig_head_socket'],
+  minifig_head_socket: ['minifig_neck_plug'],
+  minifig_arm_socket: ['minifig_arm_plug'],
+  minifig_arm_plug: ['minifig_arm_socket'],
+  minifig_wrist_socket: ['minifig_hand_plug'],
+  minifig_hand_plug: ['minifig_wrist_socket'],
+  minifig_hand_grip: ['bar'],
+  minifig_hip_plug: ['minifig_torso_socket'],
+  minifig_torso_socket: ['minifig_hip_plug'],
+  minifig_hip_pin: ['minifig_leg_socket'],
+  minifig_leg_socket: ['minifig_hip_pin'],
+  generic_surface: [],
 };
-
-function isStudFamily(kind: ConnectorKind): boolean {
-  return (
-    kind === 'stud' ||
-    kind === 'anti_stud' ||
-    kind === 'duplo_stud' ||
-    kind === 'duplo_anti_stud'
-  );
-}
 
 function isHybridStudPair(source: PartConnector, target: PartConnector): boolean {
   return (
     (source.kind === 'anti_stud' && target.kind === 'duplo_stud') ||
-    (source.kind === 'duplo_stud' && target.kind === 'anti_stud')
+    (source.kind === 'duplo_stud' && target.kind === 'anti_stud') ||
+    (source.kind === 'duplo_anti_stud' && target.kind === 'stud') ||
+    (source.kind === 'stud' && target.kind === 'duplo_anti_stud')
   );
 }
 
-function isHingePair(source: PartConnector, target: PartConnector): boolean {
-  return (
-    (source.kind === 'hinge_plug' && target.kind === 'hinge_socket') ||
-    (source.kind === 'hinge_socket' && target.kind === 'hinge_plug')
-  );
-}
-
-function pairSeatOffsetLDU(source: PartConnector, target: PartConnector): number {
-  if (isHingePair(source, target)) return 0;
-  if (isStudFamily(source.kind) && isStudFamily(target.kind)) return 0;
-  if (source.kind === 'generic_surface' || target.kind === 'generic_surface') return 0;
-
-  if (source.role === 'plug' && target.role !== 'plug') {
-    const plugDepth = source.depthLDU ?? 0;
-    const socketSeat = target.seatOffsetLDU ?? target.depthLDU ?? 0;
-    return Math.max(0, Math.min(plugDepth, socketSeat));
+function pairJointClass(source: PartConnector, target: PartConnector): ConnectorJoint {
+  if (
+    (source.kind === 'technic_pin' && target.kind === 'technic_hole') ||
+    (source.kind === 'technic_hole' && target.kind === 'technic_pin') ||
+    (source.kind === 'wheel_pin' && target.kind === 'wheel_hole') ||
+    (source.kind === 'wheel_hole' && target.kind === 'wheel_pin')
+  ) {
+    return 'frontal';
   }
-
-  if (source.role !== 'plug' && target.role === 'plug') {
-    const plugDepth = target.depthLDU ?? 0;
-    const socketSeat = source.seatOffsetLDU ?? source.depthLDU ?? 0;
-    return Math.max(0, Math.min(plugDepth, socketSeat));
+  if (
+    source.kind === 'hinge_socket' ||
+    source.kind === 'hinge_plug' ||
+    target.kind === 'hinge_socket' ||
+    target.kind === 'hinge_plug'
+  ) {
+    return 'hinge';
   }
-
-  return 0;
+  if (
+    source.kind === 'towball' ||
+    source.kind === 'towball_socket' ||
+    source.kind === 'large_ball' ||
+    source.kind === 'large_ball_socket' ||
+    target.kind === 'towball' ||
+    target.kind === 'towball_socket' ||
+    target.kind === 'large_ball' ||
+    target.kind === 'large_ball_socket'
+  ) {
+    return 'spherical';
+  }
+  if (
+    source.kind === 'bar' ||
+    source.kind === 'clip' ||
+    source.kind === 'bar_hole' ||
+    source.kind === 'minifig_hand_grip' ||
+    source.kind === 'axle' ||
+    source.kind === 'axle_hole' ||
+    target.kind === 'bar' ||
+    target.kind === 'clip' ||
+    target.kind === 'bar_hole' ||
+    target.kind === 'minifig_hand_grip' ||
+    target.kind === 'axle' ||
+    target.kind === 'axle_hole'
+  ) {
+    return 'cylindrical';
+  }
+  return 'frontal';
 }
 
 export function getConnectorPairCompatibility(
   source: PartConnector,
-  target: PartConnector
+  target: PartConnector,
+  sourcePart?: LegoPartDefinition,
+  targetPart?: LegoPartDefinition
 ): PairCompatibility {
   const sameScale = source.systemScale === target.systemScale;
   const hybrid = isHybridStudPair(source, target);
-  const compatible =
-    hybrid || (sameScale && COMPATIBILITY[source.kind].includes(target.kind));
+  const baseCompatible = COMPATIBILITY[source.kind]?.includes(target.kind) ?? false;
+
+  let compatible = baseCompatible && (sameScale || hybrid);
+
+  if (compatible && hybrid) {
+    if (
+      (source.kind === 'anti_stud' && target.kind === 'duplo_stud') ||
+      (source.kind === 'duplo_stud' && target.kind === 'anti_stud')
+    ) {
+      const systemPart = source.kind === 'anti_stud' ? sourcePart : targetPart;
+      if (!isSystemBrickForHybrid(systemPart)) compatible = false;
+    } else {
+      const duploPart = source.kind === 'duplo_anti_stud' ? sourcePart : targetPart;
+      const systemPart = source.kind === 'duplo_anti_stud' ? targetPart : sourcePart;
+      if (!isDuploOnSystemAllowed(duploPart, systemPart)) compatible = false;
+    }
+  }
 
   return {
     compatible,
     hybrid,
-    seatOffsetLDU: compatible ? pairSeatOffsetLDU(source, target) : 0,
+    seatOffsetLDU: 0,
+    joint: pairJointClass(source, target),
   };
 }
 
-function shouldSpin(kind: ConnectorKind): boolean {
-  return kind !== 'hinge_socket' && kind !== 'hinge_plug';
+function shouldSpin(sourceKind: ConnectorKind, targetKind: ConnectorKind, joint: ConnectorJoint): number {
+  if (joint === 'hinge') return 16;
+  if (joint === 'spherical') return 1;
+  if (
+    sourceKind === 'duplo_train_pin' ||
+    sourceKind === 'duplo_train_socket' ||
+    targetKind === 'duplo_train_pin' ||
+    targetKind === 'duplo_train_socket'
+  ) {
+    return 1;
+  }
+  if (joint === 'cylindrical') {
+    const axleHole =
+      (sourceKind === 'axle' && targetKind === 'axle_hole') ||
+      (sourceKind === 'axle_hole' && targetKind === 'axle');
+    return axleHole ? 4 : 1;
+  }
+  if (sourceKind.startsWith('minifig_') || targetKind.startsWith('minifig_')) return 1;
+  return 4;
+}
+
+function rotationForPair(
+  source: ConnectorAnchor,
+  target: ConnectorAnchor,
+  sourceRotation: THREE.Quaternion,
+  joint: ConnectorJoint
+): THREE.Quaternion | null {
+  if (joint === 'spherical') return sourceRotation.clone();
+
+  let desiredAxis: THREE.Vector3;
+  if (joint === 'frontal') {
+    desiredAxis = target.worldNormal.clone().negate();
+  } else if (joint === 'hinge') {
+    desiredAxis = target.worldAxis.clone();
+  } else {
+    desiredAxis = target.worldAxis.clone();
+    if (source.worldAxis.dot(desiredAxis) < 0) desiredAxis.negate();
+  }
+
+  const sourceAxis = joint === 'frontal' ? source.worldNormal : source.worldAxis;
+  if (desiredAxis.lengthSq() < 1e-6 || sourceAxis.lengthSq() < 1e-6) return null;
+  desiredAxis.normalize();
+
+  const align = new THREE.Quaternion().setFromUnitVectors(
+    sourceAxis.clone().normalize(),
+    desiredAxis
+  );
+  return align.multiply(sourceRotation);
+}
+
+function spinAxisFor(
+  target: ConnectorAnchor,
+  joint: ConnectorJoint
+): THREE.Vector3 {
+  if (joint === 'frontal') return target.worldNormal.clone().negate();
+  return target.worldAxis.clone();
+}
+
+function alignAnchors(
+  source: ConnectorAnchor,
+  target: ConnectorAnchor,
+  sourceOrigin: THREE.Vector3,
+  sourceRotation: THREE.Quaternion,
+  compatibility: PairCompatibility
+): { position: THREE.Vector3; rotation: THREE.Quaternion } | null {
+  const joint = compatibility.joint;
+  const baseRotation = rotationForPair(source, target, sourceRotation, joint);
+  if (!baseRotation) return null;
+
+  const spinAxis = spinAxisFor(target, joint);
+  if (spinAxis.lengthSq() < 1e-6) spinAxis.set(0, 1, 0);
+  spinAxis.normalize();
+
+  const spinSteps = shouldSpin(source.connector.kind, target.connector.kind, joint);
+  const localPosition = vec3(source.connector.localPosition).multiplyScalar(LDU_SCALE);
+  const sourceSlide = (source.connector.slideLengthLDU ?? 0) * LDU_SCALE;
+  const targetSlide = (target.connector.slideLengthLDU ?? 0) * LDU_SCALE;
+
+  let best:
+    | { score: number; position: THREE.Vector3; rotation: THREE.Quaternion }
+    | null = null;
+
+  for (let step = 0; step < spinSteps; step++) {
+    const spin = new THREE.Quaternion().setFromAxisAngle(
+      spinAxis,
+      ((Math.PI * 2) / spinSteps) * step
+    );
+    const rotation = spin.clone().multiply(baseRotation);
+    const rotatedLocal = localPosition.clone().applyQuaternion(rotation);
+
+    let position: THREE.Vector3;
+
+    if (joint === 'cylindrical' && sourceSlide > 0) {
+      const sourceCenter = sourceOrigin.clone().add(rotatedLocal);
+      const axisWorld = vec3(source.connector.localAxis)
+        .applyQuaternion(rotation)
+        .normalize();
+      const delta = target.worldPosition.clone().sub(sourceCenter);
+      const slide = THREE.MathUtils.clamp(
+        delta.dot(axisWorld),
+        -sourceSlide / 2,
+        sourceSlide / 2
+      );
+      position = target.worldPosition
+        .clone()
+        .sub(rotatedLocal)
+        .sub(axisWorld.multiplyScalar(slide));
+    } else if (joint === 'cylindrical' && targetSlide > 0) {
+      const delta = source.worldPosition.clone().sub(target.worldPosition);
+      const slide = THREE.MathUtils.clamp(
+        delta.dot(target.worldAxis),
+        -targetSlide / 2,
+        targetSlide / 2
+      );
+      const point = target.worldPosition
+        .clone()
+        .addScaledVector(target.worldAxis, slide);
+      position = point.sub(rotatedLocal);
+    } else {
+      position = target.worldPosition.clone().sub(rotatedLocal);
+    }
+
+    const score =
+      sourceRotation.angleTo(rotation) * 6 +
+      position.distanceTo(sourceOrigin) / LDU_SCALE * 0.08;
+
+    if (!best || score < best.score) {
+      best = { score, position, rotation };
+    }
+  }
+
+  return best ? { position: best.position, rotation: best.rotation } : null;
 }
 
 export function connectorWorld(
@@ -1170,38 +2102,26 @@ function hybridAlignmentIsOnPitch(
   return true;
 }
 
-function rotationForPair(
-  source: ConnectorAnchor,
-  target: ConnectorAnchor,
-  sourceRotation: THREE.Quaternion,
-  hinge: boolean
-): THREE.Quaternion | null {
-  const desiredAxis = hinge
-    ? target.worldAxis.clone()
-    : target.worldNormal.clone().negate();
-
-  if (desiredAxis.lengthSq() < 1e-6) return null;
-  desiredAxis.normalize();
-  if (source.worldAxis.lengthSq() < 1e-6) return null;
-
-  const align = new THREE.Quaternion().setFromUnitVectors(
-    source.worldAxis.clone().normalize(),
-    desiredAxis
-  );
-  return align.multiply(sourceRotation);
-}
-
 export function findConnectorTargets(
   sourceBrick: PlacedBrick,
   sourceConnector: PartConnector,
   bricks: PlacedBrick[],
-  maxResults: number = 2500
+  maxResults: number = 5000
 ): ConnectorTarget[] {
+  const sourcePart = getPartDefinitionOrFallback(sourceBrick.partId);
+  const sourceRotation = brickQuaternion(sourceBrick);
   const sourceWorld = connectorWorld(
     sourceConnector,
-    brickQuaternion(sourceBrick),
+    sourceRotation,
     new THREE.Vector3(...sourceBrick.position)
   );
+  const sourceAnchor: ConnectorAnchor = {
+    brickId: sourceBrick.instanceId,
+    connector: sourceConnector,
+    worldPosition: sourceWorld.position,
+    worldNormal: sourceWorld.normal,
+    worldAxis: sourceWorld.axis,
+  };
   const targets: ConnectorTarget[] = [];
 
   for (const brick of bricks) {
@@ -1212,7 +2132,12 @@ export function findConnectorTargets(
 
     for (const connector of getPartConnectors(brick.partId, part)) {
       if (connector.kind === 'generic_surface') continue;
-      const compatibility = getConnectorPairCompatibility(sourceConnector, connector);
+      const compatibility = getConnectorPairCompatibility(
+        sourceConnector,
+        connector,
+        sourcePart,
+        part
+      );
       if (!compatibility.compatible) continue;
 
       const world = connectorWorld(connector, rotation, position);
@@ -1237,8 +2162,8 @@ export function findConnectorTargets(
 
   targets.sort(
     (a, b) =>
-      a.worldPosition.distanceToSquared(sourceWorld.position) -
-      b.worldPosition.distanceToSquared(sourceWorld.position)
+      a.worldPosition.distanceToSquared(sourceAnchor.worldPosition) -
+      b.worldPosition.distanceToSquared(sourceAnchor.worldPosition)
   );
 
   return targets.length > maxResults ? targets.slice(0, maxResults) : targets;
@@ -1250,7 +2175,14 @@ export function alignConnectorPair(
   targetBrick: PlacedBrick,
   targetConnector: PartConnector
 ): ConnectorAlignment | null {
-  const compatibility = getConnectorPairCompatibility(sourceConnector, targetConnector);
+  const sourcePart = getPartDefinitionOrFallback(sourceBrick.partId);
+  const targetPart = getPartDefinitionOrFallback(targetBrick.partId);
+  const compatibility = getConnectorPairCompatibility(
+    sourceConnector,
+    targetConnector,
+    sourcePart,
+    targetPart
+  );
   if (!compatibility.compatible) return null;
 
   const sourceRotation = brickQuaternion(sourceBrick);
@@ -1274,57 +2206,28 @@ export function alignConnectorPair(
     worldAxis: targetWorld.axis,
   };
 
-  const hinge = isHingePair(sourceConnector, targetConnector);
-  const baseRotation = rotationForPair(source, target, sourceRotation, hinge);
-  if (!baseRotation) return null;
+  const aligned = alignAnchors(
+    source,
+    target,
+    sourcePosition,
+    sourceRotation,
+    compatibility
+  );
+  if (!aligned) return null;
 
-  const seatLDU = compatibility.seatOffsetLDU;
-  const seatWorld = target.worldNormal
-    .clone()
-    .multiplyScalar(seatLDU * LDU_SCALE);
-  const localPosition = vec3(sourceConnector.localPosition).multiplyScalar(LDU_SCALE);
-  const spinAxis = hinge
-    ? target.worldAxis.clone()
-    : target.worldNormal.clone().negate();
-  if (spinAxis.lengthSq() < 1e-6) spinAxis.set(0, 1, 0);
-  spinAxis.normalize();
-
-  const spinSteps = shouldSpin(sourceConnector.kind) ? 4 : 1;
-  let best:
-    | { score: number; position: THREE.Vector3; rotation: THREE.Quaternion }
-    | null = null;
-
-  for (let step = 0; step < spinSteps; step++) {
-    const spin = new THREE.Quaternion().setFromAxisAngle(
-      spinAxis,
-      (Math.PI / 2) * step
-    );
-    const rotation = spin.clone().multiply(baseRotation);
-    const snappedPosition = target.worldPosition
-      .clone()
-      .sub(seatWorld)
-      .sub(localPosition.clone().applyQuaternion(rotation));
-
-    if (
-      compatibility.hybrid &&
-      !hybridAlignmentIsOnPitch(snappedPosition, targetBrick, target.worldNormal)
-    ) {
-      continue;
-    }
-
-    const score = sourceRotation.angleTo(rotation);
-    if (!best || score < best.score) {
-      best = { score, position: snappedPosition, rotation };
-    }
+  if (
+    compatibility.hybrid &&
+    !hybridAlignmentIsOnPitch(aligned.position, targetBrick, target.worldNormal)
+  ) {
+    return null;
   }
 
-  if (!best) return null;
-
   return {
-    position: best.position,
-    rotation: new THREE.Euler().setFromQuaternion(best.rotation, 'XYZ'),
-    seatOffsetLDU: seatLDU,
+    position: aligned.position,
+    rotation: new THREE.Euler().setFromQuaternion(aligned.rotation, 'XYZ'),
+    seatOffsetLDU: 0,
     hybrid: compatibility.hybrid,
+    joint: compatibility.joint,
   };
 }
 
@@ -1405,7 +2308,6 @@ function supportSnap(
 }
 
 export function findBestSnap(options: SnapSearchOptions): SnapResult | null {
-  const toleranceLDU = options.toleranceLDU ?? 24;
   const part = getPartDefinitionOrFallback(options.partId);
   const sourceConnectors = getPartConnectors(options.partId, part);
   const currentRotation = new THREE.Euler(...options.rotation);
@@ -1421,7 +2323,10 @@ export function findBestSnap(options: SnapSearchOptions): SnapResult | null {
     connector,
     world: connectorWorld(connector, currentQuaternion, tentativePosition),
   }));
-  const searchRadiusLDU = Math.max(toleranceLDU, 24) + 20;
+  const sourceScale = sourceConnectors[0]?.systemScale ?? 'system';
+  const searchRadiusLDU =
+    Math.max(options.toleranceLDU ?? 24, 24) +
+    (sourceScale === 'duplo' ? 32 : 24);
   const searchRadius = searchRadiusLDU * LDU_SCALE;
   const sourceExtent =
     Math.max(part.lduSize.x, part.lduSize.y, part.lduSize.z) * LDU_SCALE;
@@ -1438,7 +2343,10 @@ export function findBestSnap(options: SnapSearchOptions): SnapResult | null {
     const targetPosition = new THREE.Vector3(...targetBrick.position);
     const targetExtent =
       Math.max(targetPart.lduSize.x, targetPart.lduSize.y, targetPart.lduSize.z) * LDU_SCALE;
-    if (tentativePosition.distanceTo(targetPosition) > sourceExtent + targetExtent + searchRadius + 1) {
+    if (
+      tentativePosition.distanceTo(targetPosition) >
+      sourceExtent + targetExtent + searchRadius + 1
+    ) {
       continue;
     }
 
@@ -1447,12 +2355,16 @@ export function findBestSnap(options: SnapSearchOptions): SnapResult | null {
     );
 
     for (const targetConnector of targetConnectors) {
+      if (targetConnector.kind === 'generic_surface') continue;
       const targetWorld = connectorWorld(targetConnector, targetQuaternion, targetPosition);
 
       for (const source of sourceWorlds) {
+        if (source.connector.kind === 'generic_surface') continue;
         const compatibility = getConnectorPairCompatibility(
           source.connector,
-          targetConnector
+          targetConnector,
+          part,
+          targetPart
         );
         if (!compatibility.compatible) continue;
 
@@ -1460,79 +2372,80 @@ export function findBestSnap(options: SnapSearchOptions): SnapResult | null {
           source.world.position.distanceTo(targetWorld.position) / LDU_SCALE;
         if (connectorDistanceLDU > searchRadiusLDU) continue;
 
-        const hinge = isHingePair(source.connector, targetConnector);
-        const desiredAxis = hinge
-          ? targetWorld.axis.clone()
-          : targetWorld.normal.clone().negate();
+        const sourceAnchor: ConnectorAnchor = {
+          brickId: '',
+          connector: source.connector,
+          worldPosition: source.world.position,
+          worldNormal: source.world.normal,
+          worldAxis: source.world.axis,
+        };
+        const targetAnchor: ConnectorAnchor = {
+          brickId: targetBrick.instanceId,
+          connector: targetConnector,
+          worldPosition: targetWorld.position,
+          worldNormal: targetWorld.normal,
+          worldAxis: targetWorld.axis,
+        };
 
-        if (desiredAxis.lengthSq() < 1e-6) continue;
-        desiredAxis.normalize();
-
-        const align = new THREE.Quaternion().setFromUnitVectors(
-          source.world.axis,
-          desiredAxis
+        const aligned = alignAnchors(
+          sourceAnchor,
+          targetAnchor,
+          tentativePosition,
+          currentQuaternion,
+          compatibility
         );
-        const baseRotation = align.clone().multiply(currentQuaternion);
-        const spinSteps = shouldSpin(source.connector.kind) ? 4 : 1;
-        const localPosition = vec3(source.connector.localPosition).multiplyScalar(LDU_SCALE);
-        const seatWorld = targetWorld.normal
-          .clone()
-          .multiplyScalar(compatibility.seatOffsetLDU * LDU_SCALE);
+        if (!aligned) continue;
 
-        for (let step = 0; step < spinSteps; step++) {
-          const spin = new THREE.Quaternion().setFromAxisAngle(
-            desiredAxis,
-            (Math.PI / 2) * step
-          );
-          const finalRotation = spin.clone().multiply(baseRotation);
-          const snappedPosition = targetWorld.position
-            .clone()
-            .sub(seatWorld)
-            .sub(localPosition.clone().applyQuaternion(finalRotation));
-
-          if (
-            compatibility.hybrid &&
-            !hybridAlignmentIsOnPitch(
-              snappedPosition,
-              targetBrick,
-              targetWorld.normal
-            )
-          ) {
-            continue;
-          }
-
-          const cursorDistanceLDU = snappedPosition.distanceTo(tentativePosition) / LDU_SCALE;
-
-          if (cursorDistanceLDU > searchRadiusLDU) continue;
-
-          const rotationPenalty = currentQuaternion.angleTo(finalRotation) * 6;
-          const priorityCost =
-            (source.connector.priority + targetConnector.priority) * 0.75;
-          const cost =
-            cursorDistanceLDU +
-            connectorDistanceLDU * 0.35 +
-            rotationPenalty +
-            priorityCost;
-
-          if (best && cost >= best.cost) continue;
-
-          best = {
-            cost,
-            result: {
-              kind: 'connector',
-              position: snappedPosition,
-              rotation: new THREE.Euler().setFromQuaternion(finalRotation, 'XYZ'),
-              distanceLDU: connectorDistanceLDU,
-              targetBrickId: targetBrick.instanceId,
-              sourceConnector: source.connector,
-              targetConnector,
-              targetWorldPosition: targetWorld.position.clone(),
-              targetWorldNormal: targetWorld.normal.clone(),
-              seatOffsetLDU: compatibility.seatOffsetLDU,
-              hybrid: compatibility.hybrid,
-            },
-          };
+        if (
+          compatibility.hybrid &&
+          !hybridAlignmentIsOnPitch(
+            aligned.position,
+            targetBrick,
+            targetWorld.normal
+          )
+        ) {
+          continue;
         }
+
+        const cursorDistanceLDU =
+          aligned.position.distanceTo(tentativePosition) / LDU_SCALE;
+        if (cursorDistanceLDU > searchRadiusLDU) continue;
+
+        const rotationPenalty =
+          currentQuaternion.angleTo(aligned.rotation) * 6;
+        const priorityCost =
+          (source.connector.priority + targetConnector.priority) * 0.75;
+        const hybridPenalty = compatibility.hybrid ? 3 : 0;
+        const effectiveConnectorDistance =
+          compatibility.joint === 'cylindrical'
+            ? Math.min(connectorDistanceLDU, 8)
+            : connectorDistanceLDU;
+        const cost =
+          cursorDistanceLDU +
+          effectiveConnectorDistance * 0.35 +
+          rotationPenalty +
+          priorityCost +
+          hybridPenalty;
+
+        if (best && cost >= best.cost) continue;
+
+        best = {
+          cost,
+          result: {
+            kind: 'connector',
+            position: aligned.position,
+            rotation: new THREE.Euler().setFromQuaternion(aligned.rotation, 'XYZ'),
+            distanceLDU: connectorDistanceLDU,
+            targetBrickId: targetBrick.instanceId,
+            sourceConnector: source.connector,
+            targetConnector,
+            targetWorldPosition: targetWorld.position.clone(),
+            targetWorldNormal: targetWorld.normal.clone(),
+            seatOffsetLDU: 0,
+            hybrid: compatibility.hybrid,
+            joint: compatibility.joint,
+          },
+        };
       }
     }
   }
@@ -1545,21 +2458,34 @@ export function getConnectorColor(kind: ConnectorKind): number {
   switch (kind) {
     case 'stud':
     case 'duplo_stud':
-      return 0xf59e0b;
+    case 'duplo_train_pin':
+      return 0x22c55e;
     case 'anti_stud':
     case 'duplo_anti_stud':
-      return 0x38bdf8;
+    case 'duplo_train_socket':
+      return 0x3b82f6;
     case 'technic_hole':
     case 'technic_pin':
     case 'axle':
-      return 0xa78bfa;
+    case 'axle_hole':
+      return 0x06b6d4;
     case 'bar':
+      return 0xfacc15;
     case 'clip':
-      return 0x34d399;
+      return 0xf97316;
+    case 'bar_hole':
+      return 0xd946ef;
+    case 'towball':
+    case 'towball_socket':
+    case 'large_ball':
+    case 'large_ball_socket':
     case 'hinge_socket':
     case 'hinge_plug':
-      return 0xf472b6;
+    case 'wheel_pin':
+    case 'wheel_hole':
+      return 0xffffff;
     default:
+      if (kind.startsWith('minifig_')) return 0xa855f7;
       return 0xe4e4e7;
   }
 }

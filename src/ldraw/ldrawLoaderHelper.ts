@@ -14,6 +14,8 @@ import {
   getPartDefinitionOrFallback,
   syncPartDimensionsFromMeasurement,
 } from './partsCatalogService';
+import { DUPLO_PITCH, detectSystemScale } from './connectorRegistry';
+import type { LegoSystemScale } from '../types/lego';
 import {
   applyTexmapUVs,
   attachLDrawFileMap,
@@ -667,11 +669,16 @@ interface MeasuredDimensions {
   heightPlates: number;
 }
 
-function measureGroup(group: THREE.Object3D, hasStuds: boolean): MeasuredDimensions {
+function measureGroup(
+  group: THREE.Object3D,
+  hasStuds: boolean,
+  systemScale: LegoSystemScale
+): MeasuredDimensions {
   // A medição ocorre após a conversão para o espaço do Blocchi (Y para cima
   // e escala LDU_SCALE), antes do grupo ser posicionado na cena.
   const box = new THREE.Box3().setFromObject(group);
   const size = box.getSize(new THREE.Vector3());
+  const pitch = systemScale === 'duplo' ? DUPLO_PITCH * LDU_SCALE : STUD_SPACING;
 
   const bodyHeight = Math.max(0, size.y - (hasStuds ? STUD_HEIGHT : 0));
 
@@ -679,8 +686,8 @@ function measureGroup(group: THREE.Object3D, hasStuds: boolean): MeasuredDimensi
     x: size.x,
     y: size.y,
     z: size.z,
-    studsX: Math.max(1, Math.round(size.x / STUD_SPACING)),
-    studsZ: Math.max(1, Math.round(size.z / STUD_SPACING)),
+    studsX: Math.max(1, Math.round(size.x / pitch)),
+    studsZ: Math.max(1, Math.round(size.z / pitch)),
     heightPlates: Math.max(0.5, Math.round((bodyHeight / PLATE_HEIGHT) * 100) / 100),
   };
 }
@@ -712,8 +719,10 @@ function finalizeLoadedGroup(
     group.position.y = -bbox.min.y;
   }
 
-  const measured = measureGroup(group, hasStuds);
-  syncPartDimensionsFromMeasurement(partId, measured);
+  const partDef = getPartDefinitionOrFallback(partId);
+  const systemScale = detectSystemScale(partDef);
+  const measured = measureGroup(group, hasStuds, systemScale);
+  syncPartDimensionsFromMeasurement(partId, measured, systemScale);
 
   wrapper.add(group);
   wrapper.userData = {

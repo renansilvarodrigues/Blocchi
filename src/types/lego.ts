@@ -98,16 +98,39 @@ export type ConnectorKind =
   | 'anti_stud'
   | 'duplo_stud'
   | 'duplo_anti_stud'
+  | 'duplo_train_pin'
+  | 'duplo_train_socket'
   | 'technic_hole'
   | 'technic_pin'
   | 'axle'
+  | 'axle_hole'
   | 'bar'
   | 'clip'
+  | 'bar_hole'
+  | 'towball'
+  | 'towball_socket'
+  | 'large_ball'
+  | 'large_ball_socket'
+  | 'wheel_pin'
+  | 'wheel_hole'
   | 'hinge_socket'
   | 'hinge_plug'
+  | 'minifig_neck_plug'
+  | 'minifig_head_socket'
+  | 'minifig_arm_socket'
+  | 'minifig_arm_plug'
+  | 'minifig_wrist_socket'
+  | 'minifig_hand_plug'
+  | 'minifig_hand_grip'
+  | 'minifig_hip_plug'
+  | 'minifig_torso_socket'
+  | 'minifig_hip_pin'
+  | 'minifig_leg_socket'
   | 'generic_surface';
 
 export type ConnectorRole = 'plug' | 'socket' | 'axis' | 'surface';
+
+export type ConnectorJoint = 'frontal' | 'cylindrical' | 'spherical' | 'hinge' | 'surface';
 
 export type LegoSystemScale = 'system' | 'duplo';
 
@@ -128,6 +151,10 @@ export interface PartConnector {
   depthLDU?: number;
   /** Profundidade de assentamento do socket, medida a partir da face de encaixe. */
   seatOffsetLDU?: number;
+  /** Comprimento útil de deslizamento em juntas cilíndricas (barras, eixos). */
+  slideLengthLDU?: number;
+  /** Classe geométrica da junta; derivada do tipo quando ausente. */
+  joint?: ConnectorJoint;
   primitive?: string;
 }
 
@@ -189,4 +216,5 @@ export interface ViewportSettings {
   studSnapping: boolean;
   advancedSnapping: boolean;
   snapToleranceLDU: number;
+  showConnectorDebug: boolean;
 }

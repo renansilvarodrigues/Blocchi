@@ -73,6 +73,7 @@ export function App() {
     studSnapping: true,
     advancedSnapping: true,
     snapToleranceLDU: 24,
+    showConnectorDebug: false,
   });
 
   // Pré-carrega conectores LDraw das peças em cena para o Snap Avançado.
@@ -641,6 +642,12 @@ export function App() {
         setSelectionSubMode('box');
       } else if (e.key === 'Delete' || e.key === 'x' || e.key === 'X') {
         handleDeleteSelected();
+      } else if ((e.key === 'd' || e.key === 'D') && !e.shiftKey && !isCtrl) {
+        e.preventDefault();
+        setViewportSettings((prev) => ({
+          ...prev,
+          showConnectorDebug: !prev.showConnectorDebug,
+        }));
       } else if ((e.key === 'd' || e.key === 'D') && e.shiftKey) {
         e.preventDefault();
         handleDuplicateSelected();

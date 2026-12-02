@@ -1,4 +1,4 @@
-import type { LegoPartDefinition, LegoCategory } from '../types/lego';
+import type { LegoPartDefinition, LegoCategory, LegoSystemScale } from '../types/lego';
 export { OFFICIAL_LDRAW_CATEGORIES } from '../types/lego';
 import { LEGO_PARTS_CATALOG } from './partsData';
 import { LDRAW_BASE_PATH } from './ldrawLibrary';
@@ -13,6 +13,7 @@ let cachedCatalog: LegoPartDefinition[] | null = null;
 let catalogPromise: Promise<LegoPartDefinition[]> | null = null;
 const partMap = new Map<string, LegoPartDefinition>();
 const measuredPartSizes = new Map<string, MeasuredPartSize>();
+const measuredPartScales = new Map<string, LegoSystemScale>();
 
 // Inicializa o mapa com as peças curadas embutidas
 LEGO_PARTS_CATALOG.forEach((part) => partMap.set(part.id.toLowerCase(), part));
@@ -839,8 +840,15 @@ function applyMeasuredPartSize(
   part: LegoPartDefinition,
   measured: MeasuredPartSize
 ): void {
-  const studsX = measured.studsX;
-  const studsZ = measured.studsZ;
+  const hasNominalTrackFootprint =
+    /track|rail/i.test(`${part.name} ${part.category}`) &&
+    (part.dimensions.studsX > 1 || part.dimensions.studsZ > 1);
+  const studsX = hasNominalTrackFootprint
+    ? part.dimensions.studsX
+    : measured.studsX;
+  const studsZ = hasNominalTrackFootprint
+    ? part.dimensions.studsZ
+    : measured.studsZ;
   const useMeasuredHeight =
     measured.heightPlates >= 1 ||
     part.category === 'Stickers' ||
@@ -848,26 +856,33 @@ function applyMeasuredPartSize(
   const heightPlates = useMeasuredHeight
     ? measured.heightPlates
     : part.dimensions.heightPlates;
+  const systemScale = measuredPartScales.get(part.id.toLowerCase()) ?? 'system';
+  const pitch = systemScale === 'duplo' ? 40 : 20;
+  const lduSize = {
+    x: studsX * pitch,
+    y: heightPlates * 8,
+    z: studsZ * pitch,
+  };
 
   if (
     studsX === part.dimensions.studsX &&
     studsZ === part.dimensions.studsZ &&
-    heightPlates === part.dimensions.heightPlates
+    heightPlates === part.dimensions.heightPlates &&
+    lduSize.x === part.lduSize.x &&
+    lduSize.y === part.lduSize.y &&
+    lduSize.z === part.lduSize.z
   ) {
     return;
   }
 
   part.dimensions = { studsX, studsZ, heightPlates };
-  part.lduSize = {
-    x: studsX * 20,
-    y: heightPlates * 8,
-    z: studsZ * 20,
-  };
+  part.lduSize = lduSize;
 }
 
 export function syncPartDimensionsFromMeasurement(
   partId: string,
-  measured: MeasuredPartSize
+  measured: MeasuredPartSize,
+  systemScale: LegoSystemScale = 'system'
 ): void {
   const key = partId.toLowerCase();
   const part = partMap.get(key);
@@ -875,6 +890,7 @@ export function syncPartDimensionsFromMeasurement(
 
   const normalized = normalizeMeasuredPartSize(measured);
   measuredPartSizes.set(key, normalized);
+  measuredPartScales.set(key, systemScale);
   applyMeasuredPartSize(part, normalized);
 }
 
