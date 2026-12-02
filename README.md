@@ -66,7 +66,7 @@ https://images.unsplash.com/photo-1716406756220-a1e40d06420d?q=80&w=2070&auto=fo
 
 1. Clone o repositório:
 ```bash
-git clone https://github.com/SEU_USUARIO/blocchi.git
+git clone (https://github.com/renansilvarodrigues/Blocchi)
 cd blocchi
 ```
 
