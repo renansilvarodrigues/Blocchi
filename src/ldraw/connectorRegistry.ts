@@ -35,6 +35,8 @@ type PrimitiveClass =
   | 'hollow_stud'
   | 'anti_stud'
   | 'technic_hole'
+  | 'technic_pin'
+  | 'axle'
   | 'axle_hole'
   | 'clip'
   | 'hinge_socket'
@@ -60,8 +62,16 @@ interface PrimitiveInstance {
   path: string;
 }
 
+interface CylinderInstance {
+  matrix: THREE.Matrix4;
+  path: string;
+  base: string;
+  full: boolean;
+}
+
 interface ParsedPrimitiveTree {
   instances: PrimitiveInstance[];
+  cylinders: CylinderInstance[];
   yMax: number;
   bounds: BoundsLDU | null;
 }
@@ -368,12 +378,28 @@ function primitiveBaseName(fileName: string): string {
   );
 }
 
-function classifyPrimitive(fileName: string): PrimitiveClass | null {
+function isCylinderPrimitive(fileName: string): boolean {
   const base = primitiveBaseName(fileName);
-  if (!base) return null;
+  return (
+    /^(1-4|2-4|3-4|4-4|5-8|5-16|6-8|8-8)cyl/.test(base) ||
+    base === '4-4cyl1sph2'
+  );
+}
+
+function isFullCylinderPrimitive(base: string): boolean {
+  return (
+    base.startsWith('4-4cyli') ||
+    base.startsWith('4-4cylo') ||
+    base.startsWith('4-4cylc')
+  );
+}
+
+function isSuppressedPrimitive(fileName: string): boolean {
+  const base = primitiveBaseName(fileName);
+  if (!base) return false;
 
   if (base === 'stud4' || base.startsWith('stud4') || /(^|-)stud4/.test(base)) {
-    return 'anti_stud';
+    return true;
   }
   if (
     /^stud3a?$/.test(base) ||
@@ -384,21 +410,43 @@ function classifyPrimitive(fileName: string): PrimitiveClass | null {
     base.startsWith('stud22') ||
     base.startsWith('stud23')
   ) {
-    return 'anti_stud';
+    return true;
   }
   if (base === 'stud11' || base === 'stud27' || base === 'stud27a') {
-    return 'duplo_anti_stud_tube';
+    return true;
   }
-  if (base === 'stud8s2') return null;
-  if (/^stud8/.test(base)) return 'duplo_anti_stud_tube';
+  return /^stud8/.test(base);
+}
+
+function classifyPrimitive(fileName: string): PrimitiveClass | null {
+  const base = primitiveBaseName(fileName);
+  if (!base) return null;
+
+  // Underside tubes (stud4/stud3/stud8/stud11/stud27) are NOT anti-studs.
+  // They are centered on tube positions (half-pitch offsets) and must never
+  // become primary anti-stud connectors. The anti-stud grid is inferred from
+  // the part footprint instead (see inferConnectors).
+  if (isSuppressedPrimitive(fileName)) return null;
   if (base === 'duplopin') return 'duplo_train_pin';
   if (base === 'duplohol') return 'duplo_train_socket';
   if (base === 'dsnappin') return 'duplo_stud';
   if (/^stud(7|20)/.test(base)) return 'duplo_stud';
   if (base.startsWith('stud2') || base === 'stud15') return 'hollow_stud';
   if (base.startsWith('stud')) return 'stud';
-  if (base === 'peghole') return 'technic_hole';
-  if (base.startsWith('axlehol')) return 'axle_hole';
+  if (base.startsWith('peghole')) return 'technic_hole';
+  if (base === 'axlehole' || base === 'axlehol4' || base === 'axlehol5') {
+    return 'axle_hole';
+  }
+  if (
+    base === 'axle' ||
+    base === 'axles' ||
+    base === 'axlec' ||
+    base === 'axleend20' ||
+    base === 'axlehol8'
+  ) {
+    return 'axle';
+  }
+  if (/^(connect|confric(?!rib))/.test(base)) return 'technic_pin';
   if (base.startsWith('clip')) return 'clip';
   if (
     base.startsWith('dhingesocket') ||
@@ -525,6 +573,7 @@ function parsePrimitiveTree(
   files: Map<string, string>
 ): ParsedPrimitiveTree {
   const instances: PrimitiveInstance[] = [];
+  const cylinders: CylinderInstance[] = [];
   const bounds: BoundsLDU = {
     min: new THREE.Vector3(Infinity, Infinity, Infinity),
     max: new THREE.Vector3(-Infinity, -Infinity, -Infinity),
@@ -572,6 +621,26 @@ function parsePrimitiveTree(
         );
 
         const childMatrix = new THREE.Matrix4().multiplyMatrices(parentMatrix, localMatrix);
+        const childBase = primitiveBaseName(fileName);
+
+        if (isSuppressedPrimitive(fileName)) continue;
+
+        if (isCylinderPrimitive(fileName)) {
+          const cylinderBounds = getPrimitiveBounds(childPath, files);
+          if (cylinderBounds) {
+            transformBounds(cylinderBounds, childMatrix, bounds);
+          }
+          if (collectConnectors) {
+            cylinders.push({
+              matrix: childMatrix.clone(),
+              path: childPath,
+              base: childBase,
+              full: isFullCylinderPrimitive(childBase),
+            });
+          }
+          continue;
+        }
+
         const primitive = classifyPrimitive(fileName);
 
         if (primitive) {
@@ -613,13 +682,24 @@ function parsePrimitiveTree(
     const rootBounds = getPrimitiveBounds(rootPath, files);
     if (rootBounds) transformBounds(rootBounds, new THREE.Matrix4(), bounds);
     instances.push({ matrix: new THREE.Matrix4(), primitive: rootPrimitive, path: rootPath });
-  } else {
+  } else if (isCylinderPrimitive(rootPath)) {
+    const rootBounds = getPrimitiveBounds(rootPath, files);
+    if (rootBounds) transformBounds(rootBounds, new THREE.Matrix4(), bounds);
+    const rootBase = primitiveBaseName(rootPath);
+    cylinders.push({
+      matrix: new THREE.Matrix4(),
+      path: rootPath,
+      base: rootBase,
+      full: isFullCylinderPrimitive(rootBase),
+    });
+  } else if (!isSuppressedPrimitive(rootPath)) {
     visit(rootPath, rootText, new THREE.Matrix4(), true, 0, new Set());
   }
 
   const hasBounds = Number.isFinite(bounds.min.x) && Number.isFinite(bounds.max.x);
   return {
     instances,
+    cylinders,
     yMax: Number.isFinite(bounds.max.y) ? bounds.max.y : 0,
     bounds: hasBounds
       ? { min: bounds.min.clone(), max: bounds.max.clone() }
@@ -722,7 +802,13 @@ function extractedConnectorsFromPrimitive(
     const normal = ldrawVectorToBlocchi(normalLDraw.clone().transformDirection(instance.matrix)).normalize();
     const axis = ldrawVectorToBlocchi(axisLDraw.clone().transformDirection(instance.matrix)).normalize();
 
-    if (partBounds && isSurfaceConnector(kind) && !isAtPartSurface(position, normal, partBounds)) {
+    const surfaceTolerance =
+      kind === 'duplo_stud' || kind === 'duplo_anti_stud' ? 12 : 5;
+    if (
+      partBounds &&
+      isSurfaceConnector(kind) &&
+      !isAtPartSurface(position, normal, partBounds, surfaceTolerance)
+    ) {
       return;
     }
 
@@ -924,6 +1010,41 @@ function extractedConnectorsFromPrimitive(
       );
       break;
     }
+    case 'axle': {
+      if (!metrics) break;
+      const scaleY = new THREE.Vector3()
+        .setFromMatrixColumn(instance.matrix, 1)
+        .length();
+      const length = (metrics.max.y - metrics.min.y) * scaleY;
+      if (length < 6) break;
+      const slideLength = base === 'axlehol8' ? length + 5 : length;
+      const direction =
+        base === 'axleend20'
+          ? new THREE.Vector3(0, -1, 0)
+          : new THREE.Vector3(0, 1, 0);
+      add(
+        'axle',
+        primitiveCenter,
+        direction,
+        direction,
+        4,
+        length,
+        slideLength
+      );
+      break;
+    }
+    case 'technic_pin': {
+      add(
+        'technic_pin',
+        new THREE.Vector3(),
+        new THREE.Vector3(0, -1, 0),
+        new THREE.Vector3(0, -1, 0),
+        6,
+        20,
+        20
+      );
+      break;
+    }
     case 'clip': {
       add(
         'clip',
@@ -1098,6 +1219,26 @@ function registryConnectors(part: LegoPartDefinition): RegistryConnector[] {
     });
   }
 
+  if (key.startsWith('48729')) {
+    add({
+      kind: 'bar',
+      position: [0, 13.3, 0],
+      normal: [0, -1, 0],
+      axis: [0, -1, 0],
+      radius: 4,
+      depth: 22.6,
+      slideLength: 22.6,
+    });
+    add({
+      kind: 'clip',
+      position: [0, 24.6, 0],
+      normal: [0, 0, 1],
+      axis: [0, 0, 1],
+      radius: 4,
+      depth: 8,
+    });
+  }
+
   if (key.startsWith('64567')) {
     add({
       kind: 'bar',
@@ -1138,8 +1279,8 @@ function registryConnectors(part: LegoPartDefinition): RegistryConnector[] {
     add({
       kind: 'towball',
       position: [-10, 8, 0],
-      normal: [0, 1, 0],
-      axis: [0, 1, 0],
+      normal: [-1, 0, 0],
+      axis: [-1, 0, 0],
       radius: 8,
       depth: 16,
     });
@@ -1371,7 +1512,7 @@ function dedupeConnectors(connectors: PartConnector[]): PartConnector[] {
     const duplicateIndex = result.findIndex(
       (existing) =>
         existing.kind === connector.kind &&
-        connectorDistanceLDU(existing, connector) < 1.5 &&
+        connectorDistanceLDU(existing, connector) < 1 &&
         (isBallConnector(connector.kind) ||
           sameDirection(existing.localNormal, connector.localNormal, 0.98))
     );
@@ -1383,10 +1524,7 @@ function dedupeConnectors(connectors: PartConnector[]): PartConnector[] {
 
     const existing = result[duplicateIndex];
     const preferRegistry =
-      existing.source === 'extracted' &&
-      connector.source === 'extracted' &&
-      Boolean(existing.primitive) &&
-      !connector.primitive;
+      connector.primitive === 'registry' && existing.primitive !== 'registry';
     if (
       preferRegistry ||
       (existing.source === 'inferred' && connector.source === 'extracted')
@@ -1408,6 +1546,17 @@ function mergeConnectors(
 
   const merged = [...extracted];
   const extractedKinds = new Set(extracted.map((connector) => connector.kind));
+  const hasShaft = extracted.some(
+    (connector) =>
+      connector.kind === 'bar' ||
+      connector.kind === 'axle' ||
+      connector.kind === 'technic_pin'
+  );
+  const hasTopStud = extracted.some(
+    (connector) =>
+      (connector.kind === 'stud' || connector.kind === 'duplo_stud') &&
+      connector.localNormal[1] > 0.9
+  );
 
   for (const connector of inferred) {
     if (connector.kind === 'generic_surface') {
@@ -1416,6 +1565,18 @@ function mergeConnectors(
     }
 
     if (extractedKinds.has(connector.kind)) continue;
+
+    if (
+      hasShaft &&
+      !hasTopStud &&
+      (connector.kind === 'stud' ||
+        connector.kind === 'anti_stud' ||
+        connector.kind === 'duplo_stud' ||
+        connector.kind === 'duplo_anti_stud')
+    ) {
+      continue;
+    }
+
     merged.push(connector);
   }
 
@@ -1445,6 +1606,600 @@ function surfaceGrid(nx: number, nz: number, pitch: number): Array<[number, numb
   return positions;
 }
 
+interface CylinderSegment {
+  p0: THREE.Vector3;
+  p1: THREE.Vector3;
+  axis: THREE.Vector3;
+  radius: number;
+  length: number;
+}
+
+function mergeCylinderSegments(
+  segments: CylinderSegment[]
+): Array<{ center: THREE.Vector3; axis: THREE.Vector3; radius: number; length: number }> {
+  const groups: Array<{
+    axis: THREE.Vector3;
+    origin: THREE.Vector3;
+    points: THREE.Vector3[];
+    radius: number;
+  }> = [];
+
+  for (const segment of segments) {
+    let group = groups.find((candidate) => {
+      if (Math.abs(candidate.axis.dot(segment.axis)) < 0.995) return false;
+      const offset = segment.p0.clone().sub(candidate.origin);
+      const perpendicular = offset
+        .clone()
+        .sub(candidate.axis.clone().multiplyScalar(offset.dot(candidate.axis)));
+      return perpendicular.length() < 1.5;
+    });
+
+    if (!group) {
+      group = {
+        axis: segment.axis.clone(),
+        origin: segment.p0.clone(),
+        points: [],
+        radius: segment.radius,
+      };
+      groups.push(group);
+    }
+
+    group.points.push(segment.p0.clone(), segment.p1.clone());
+    group.radius = Math.max(group.radius, segment.radius);
+  }
+
+  return groups.map((group) => {
+    const axis = group.axis.clone().normalize();
+    const projections = group.points.map((point) => point.dot(axis));
+    const min = Math.min(...projections);
+    const max = Math.max(...projections);
+    const perpendicularOrigin = group.origin
+      .clone()
+      .sub(axis.clone().multiplyScalar(group.origin.dot(axis)));
+    const center = perpendicularOrigin.add(axis.clone().multiplyScalar((min + max) / 2));
+
+    return { center, axis, radius: group.radius, length: max - min };
+  });
+}
+
+function extractBarConnectors(
+  parsed: ParsedPrimitiveTree,
+  systemScale: LegoSystemScale,
+  yMax: number,
+  startIndex: number
+): PartConnector[] {
+  const segments: CylinderSegment[] = [];
+
+  for (const cylinder of parsed.cylinders) {
+    if (!cylinder.full) continue;
+
+    const columnX = new THREE.Vector3().setFromMatrixColumn(cylinder.matrix, 0);
+    const columnY = new THREE.Vector3().setFromMatrixColumn(cylinder.matrix, 1);
+    const columnZ = new THREE.Vector3().setFromMatrixColumn(cylinder.matrix, 2);
+    const rx = columnX.length();
+    const rz = columnZ.length();
+    if (Math.abs(rx - rz) > 0.6) continue;
+
+    const radius = (rx + rz) / 2;
+    if (radius < 3.4 || radius > 4.6) continue;
+
+    const length = columnY.length();
+    if (length < 6) continue;
+
+    const p0 = new THREE.Vector3().applyMatrix4(cylinder.matrix);
+    const p1 = new THREE.Vector3(0, 1, 0).applyMatrix4(cylinder.matrix);
+    const axis = p1.clone().sub(p0);
+    if (axis.lengthSq() < 1e-8) continue;
+    axis.normalize();
+
+    segments.push({ p0, p1, axis, radius, length });
+  }
+
+  if (segments.length === 0) return [];
+
+  const connectors: PartConnector[] = [];
+  let index = startIndex;
+
+  for (const segment of mergeCylinderSegments(segments)) {
+    if (segment.length < 6) continue;
+    const position = ldrawPointToBlocchi(segment.center, yMax);
+    const axis = ldrawVectorToBlocchi(segment.axis).normalize();
+
+    connectors.push(
+      makeConnector(
+        'bar',
+        roleForKind('bar'),
+        position,
+        axis,
+        axis,
+        systemScale,
+        'extracted',
+        priorityForKind('bar'),
+        index++,
+        segment.radius,
+        segment.length,
+        'cylinder',
+        segment.length
+      )
+    );
+  }
+
+  return connectors;
+}
+
+function cylinderCoverageDegrees(base: string): number | null {
+  const match = /^(\d+)-(\d+)cyl/.exec(base);
+  if (!match) return null;
+  const numerator = Number(match[1]);
+  const denominator = Number(match[2]);
+  if (!numerator || !denominator) return null;
+  return (numerator / denominator) * 360;
+}
+
+interface PartialCylinderGroup {
+  axis: THREE.Vector3;
+  origin: THREE.Vector3;
+  points: THREE.Vector3[];
+  radius: number;
+  cylinders: CylinderInstance[];
+}
+
+function extractClipFallbackConnectors(
+  parsed: ParsedPrimitiveTree,
+  part: LegoPartDefinition,
+  title: string,
+  systemScale: LegoSystemScale,
+  yMax: number,
+  startIndex: number,
+  existing: PartConnector[]
+): PartConnector[] {
+  if (existing.some((connector) => connector.kind === 'clip')) return [];
+
+  const text = `${title} ${part.name} ${part.category}`.toLowerCase();
+  if (!/\bclip\b/.test(text)) return [];
+
+  const groups: PartialCylinderGroup[] = [];
+
+  for (const cylinder of parsed.cylinders) {
+    if (cylinder.full) continue;
+
+    const coverage = cylinderCoverageDegrees(cylinder.base);
+    if (coverage === null || coverage >= 359) continue;
+
+    const columnX = new THREE.Vector3().setFromMatrixColumn(cylinder.matrix, 0);
+    const columnY = new THREE.Vector3().setFromMatrixColumn(cylinder.matrix, 1);
+    const columnZ = new THREE.Vector3().setFromMatrixColumn(cylinder.matrix, 2);
+    const rx = columnX.length();
+    const rz = columnZ.length();
+    if (Math.abs(rx - rz) > 0.6) continue;
+
+    const radius = (rx + rz) / 2;
+    if (radius < 3.4 || radius > 4.6) continue;
+
+    const length = columnY.length();
+    if (length < 6 || length > 24) continue;
+
+    const p0 = new THREE.Vector3().applyMatrix4(cylinder.matrix);
+    const p1 = new THREE.Vector3(0, 1, 0).applyMatrix4(cylinder.matrix);
+    const axis = p1.clone().sub(p0);
+    if (axis.lengthSq() < 1e-8) continue;
+    axis.normalize();
+
+    let group = groups.find((candidate) => {
+      if (Math.abs(candidate.axis.dot(axis)) < 0.995) return false;
+      const offset = p0.clone().sub(candidate.origin);
+      const perpendicular = offset
+        .clone()
+        .sub(candidate.axis.clone().multiplyScalar(offset.dot(candidate.axis)));
+      if (perpendicular.length() >= 1.5) return false;
+
+      const projections = candidate.points.map((point) =>
+        point.dot(candidate.axis)
+      );
+      const min = Math.min(...projections);
+      const max = Math.max(...projections);
+      const newMin = Math.min(p0.dot(candidate.axis), p1.dot(candidate.axis));
+      const newMax = Math.max(p0.dot(candidate.axis), p1.dot(candidate.axis));
+      return newMin <= max + 2 && newMax >= min - 2;
+    });
+
+    if (!group) {
+      group = {
+        axis: axis.clone(),
+        origin: p0.clone(),
+        points: [],
+        radius,
+        cylinders: [],
+      };
+      groups.push(group);
+    }
+
+    group.points.push(p0.clone(), p1.clone());
+    group.radius = Math.max(group.radius, radius);
+    group.cylinders.push(cylinder);
+  }
+
+  const connectors: PartConnector[] = [];
+  let index = startIndex;
+
+  for (const group of groups) {
+    const axis = group.axis.clone().normalize();
+    const projections = group.points.map((point) => point.dot(axis));
+    const min = Math.min(...projections);
+    const max = Math.max(...projections);
+    const length = max - min;
+    if (length < 6 || length > 24) continue;
+
+    const perpendicularOrigin = group.origin
+      .clone()
+      .sub(axis.clone().multiplyScalar(group.origin.dot(axis)));
+    const center = perpendicularOrigin.add(
+      axis.clone().multiplyScalar((min + max) / 2)
+    );
+
+    const reference =
+      Math.abs(axis.x) < 0.9
+        ? new THREE.Vector3(1, 0, 0)
+        : new THREE.Vector3(0, 1, 0);
+    const u = reference
+      .clone()
+      .sub(axis.clone().multiplyScalar(reference.dot(axis)))
+      .normalize();
+    const v = axis.clone().cross(u).normalize();
+    const bins = new Array<boolean>(360).fill(false);
+
+    for (const cylinder of group.cylinders) {
+      const coverage = cylinderCoverageDegrees(cylinder.base);
+      if (coverage === null) continue;
+      const steps = Math.max(12, Math.ceil(coverage / 3));
+
+      for (let step = 0; step <= steps; step++) {
+        const theta = ((coverage * Math.PI) / 180) * (step / steps);
+        const direction = new THREE.Vector3(
+          Math.cos(theta),
+          0,
+          Math.sin(theta)
+        ).transformDirection(cylinder.matrix);
+        const perpendicular = direction
+          .clone()
+          .sub(axis.clone().multiplyScalar(direction.dot(axis)));
+        if (perpendicular.lengthSq() < 1e-6) continue;
+        perpendicular.normalize();
+
+        const angle = Math.atan2(perpendicular.dot(v), perpendicular.dot(u));
+        let bin = Math.floor(((angle + Math.PI) / (Math.PI * 2)) * 360) % 360;
+        if (bin < 0) bin += 360;
+        bins[bin] = true;
+      }
+    }
+
+    let bestStart = 0;
+    let bestLength = 0;
+    let currentStart = -1;
+    let currentLength = 0;
+
+    for (let i = 0; i < 720; i++) {
+      if (!bins[i % 360]) {
+        if (currentStart < 0) currentStart = i;
+        currentLength++;
+        if (currentLength > bestLength && currentLength <= 360) {
+          bestLength = currentLength;
+          bestStart = currentStart;
+        }
+      } else {
+        currentStart = -1;
+        currentLength = 0;
+      }
+    }
+
+    if (bestLength < 60 || bestLength > 300) continue;
+
+    const centerBin = (bestStart + bestLength / 2) % 360;
+    const angle = (centerBin / 360) * Math.PI * 2 - Math.PI;
+    const normalLDraw = u
+      .clone()
+      .multiplyScalar(Math.cos(angle))
+      .add(v.clone().multiplyScalar(Math.sin(angle)))
+      .normalize();
+
+    connectors.push(
+      makeConnector(
+        'clip',
+        roleForKind('clip'),
+        ldrawPointToBlocchi(center, yMax),
+        ldrawVectorToBlocchi(normalLDraw).normalize(),
+        ldrawVectorToBlocchi(axis).normalize(),
+        systemScale,
+        'extracted',
+        priorityForKind('clip'),
+        index++,
+        connectorRadius('clip'),
+        connectorDepth('clip'),
+        'clip-fallback'
+      )
+    );
+  }
+
+  return connectors;
+}
+
+function uniqueGridCoordinates(values: number[]): number[] {
+  const sorted = [...values].sort((a, b) => a - b);
+  const result: number[] = [];
+  for (const value of sorted) {
+    if (
+      result.length === 0 ||
+      Math.abs(value - result[result.length - 1]) > 1
+    ) {
+      result.push(value);
+    }
+  }
+  return result;
+}
+
+function buildAntiStudGrid(
+  part: LegoPartDefinition,
+  systemScale: LegoSystemScale,
+  partBounds: BoundsLDU | null,
+  connectors: PartConnector[],
+  startIndex: number
+): PartConnector[] {
+  if (part.isFlexible) return [];
+
+  const name = part.name.toLowerCase();
+  const text = `${part.name} ${part.category}`.toLowerCase();
+  if (/baseplate/.test(text)) return [];
+  if (/\bpin\b|\baxle\b|\bbar\b|\brod\b/.test(name)) return [];
+
+  const shouldGenerate =
+    part.hasStuds ||
+    /brick|plate|technic|tile|slope|arch|wedge|curved|round|duplo/.test(text);
+  if (!shouldGenerate) return [];
+
+  const topStuds = connectors.filter(
+    (connector) =>
+      (connector.kind === 'stud' || connector.kind === 'duplo_stud') &&
+      connector.localNormal[1] > 0.9
+  );
+  const hasShaft = connectors.some(
+    (connector) =>
+      connector.kind === 'bar' ||
+      connector.kind === 'bar_hole' ||
+      connector.kind === 'axle' ||
+      connector.kind === 'technic_pin'
+  );
+  if (topStuds.length === 0 && hasShaft) return [];
+
+  const pitch = systemScale === 'duplo' ? DUPLO_PITCH : SYSTEM_PITCH;
+  let xs: number[];
+  let zs: number[];
+
+  if (topStuds.length > 0) {
+    xs = uniqueGridCoordinates(
+      topStuds.map((connector) => connector.localPosition[0])
+    );
+    zs = uniqueGridCoordinates(
+      topStuds.map((connector) => connector.localPosition[2])
+    );
+  } else {
+    if (!partBounds) return [];
+    const measuredNx = Math.max(
+      1,
+      Math.round((partBounds.max.x - partBounds.min.x) / pitch)
+    );
+    const measuredNz = Math.max(
+      1,
+      Math.round((partBounds.max.z - partBounds.min.z) / pitch)
+    );
+    const nominalMax = part.isFallback
+      ? Number.POSITIVE_INFINITY
+      : Math.max(part.dimensions.studsX, part.dimensions.studsZ, 1);
+    const nx = Math.min(measuredNx, nominalMax);
+    const nz = Math.min(measuredNz, nominalMax);
+    xs = Array.from({ length: nx }, (_, index) => (index - (nx - 1) / 2) * pitch);
+    zs = Array.from({ length: nz }, (_, index) => (index - (nz - 1) / 2) * pitch);
+  }
+
+  const kind: ConnectorKind =
+    systemScale === 'duplo' ? 'duplo_anti_stud' : 'anti_stud';
+
+  const result: PartConnector[] = [];
+  let index = startIndex;
+
+  for (const x of xs) {
+    for (const z of zs) {
+      result.push(
+        makeConnector(
+          kind,
+          roleForKind(kind),
+          new THREE.Vector3(x, 0, z),
+          new THREE.Vector3(0, -1, 0),
+          new THREE.Vector3(0, -1, 0),
+          systemScale,
+          'extracted',
+          priorityForKind(kind),
+          index++,
+          connectorRadius(kind),
+          connectorDepth(kind),
+          'grid'
+        )
+      );
+    }
+  }
+
+  return result;
+}
+
+function mergeAxleConnectors(
+  connectors: PartConnector[],
+  startIndex: number
+): PartConnector[] {
+  const axles = connectors.filter((connector) => connector.kind === 'axle');
+  if (axles.length <= 1) return connectors;
+
+  const groups: Array<{
+    axis: THREE.Vector3;
+    origin: THREE.Vector3;
+    points: THREE.Vector3[];
+    template: PartConnector;
+    count: number;
+  }> = [];
+
+  for (const axle of axles) {
+    const axis = vec3(axle.localAxis).normalize();
+    const position = vec3(axle.localPosition);
+    const half = (axle.slideLengthLDU ?? 0) / 2;
+    const p0 = position.clone().sub(axis.clone().multiplyScalar(half));
+    const p1 = position.clone().add(axis.clone().multiplyScalar(half));
+
+    let group = groups.find((candidate) => {
+      if (Math.abs(candidate.axis.dot(axis)) < 0.995) return false;
+      const offset = position.clone().sub(candidate.origin);
+      const perpendicular = offset
+        .clone()
+        .sub(candidate.axis.clone().multiplyScalar(offset.dot(candidate.axis)));
+      if (perpendicular.length() >= 1.5) return false;
+
+      const projections = candidate.points.map((point) =>
+        point.dot(candidate.axis)
+      );
+      const min = Math.min(...projections);
+      const max = Math.max(...projections);
+      const newMin = Math.min(p0.dot(candidate.axis), p1.dot(candidate.axis));
+      const newMax = Math.max(p0.dot(candidate.axis), p1.dot(candidate.axis));
+      return newMin <= max + 2 && newMax >= min - 2;
+    });
+
+    if (!group) {
+      group = {
+        axis: axis.clone(),
+        origin: position.clone(),
+        points: [],
+        template: axle,
+        count: 0,
+      };
+      groups.push(group);
+    }
+
+    group.points.push(p0, p1);
+    group.count += 1;
+  }
+
+  const others = connectors.filter((connector) => connector.kind !== 'axle');
+  let index = startIndex;
+  const merged: PartConnector[] = [];
+
+  for (const group of groups) {
+    if (group.count === 1) {
+      merged.push(group.template);
+      continue;
+    }
+
+    const axis = group.axis.clone().normalize();
+    const projections = group.points.map((point) => point.dot(axis));
+    const min = Math.min(...projections);
+    const max = Math.max(...projections);
+    const perpendicularOrigin = group.origin
+      .clone()
+      .sub(axis.clone().multiplyScalar(group.origin.dot(axis)));
+    const center = perpendicularOrigin.add(axis.clone().multiplyScalar((min + max) / 2));
+
+    merged.push(
+      makeConnector(
+        'axle',
+        group.template.role,
+        center,
+        axis,
+        axis,
+        group.template.systemScale,
+        'extracted',
+        group.template.priority,
+        index++,
+        group.template.radiusLDU,
+        group.template.depthLDU,
+        'merged-axle',
+        max - min
+      )
+    );
+  }
+
+  return [...others, ...merged];
+}
+
+function isBarCoveredByRegistry(
+  bar: PartConnector,
+  registry: PartConnector
+): boolean {
+  if (bar.kind !== 'bar') return false;
+  if (registry.kind !== 'bar' && registry.kind !== 'bar_hole') return false;
+
+  const barAxis = vec3(bar.localAxis).normalize();
+  const registryAxis = vec3(registry.localAxis).normalize();
+  if (Math.abs(barAxis.dot(registryAxis)) < 0.98) return false;
+
+  const barPosition = vec3(bar.localPosition);
+  const registryPosition = vec3(registry.localPosition);
+  const offset = barPosition.clone().sub(registryPosition);
+  const perpendicular = offset
+    .clone()
+    .sub(registryAxis.clone().multiplyScalar(offset.dot(registryAxis)));
+  if (perpendicular.length() > 1.5) return false;
+
+  const registryHalf = (registry.slideLengthLDU ?? 0) / 2;
+  const center = offset.dot(registryAxis);
+  return center >= -registryHalf - 1 && center <= registryHalf + 1;
+}
+
+function ldrawPartTitle(text: string): string {
+  for (const line of text.split(/\r?\n/)) {
+    if (!/^0\s+/.test(line)) continue;
+    if (/^0\s+(Name:|!)/i.test(line)) continue;
+    return line.replace(/^0\s+/, '').trim();
+  }
+  return '';
+}
+
+function suppressHollowStudsAtShaftEnds(
+  connectors: PartConnector[],
+  title: string
+): PartConnector[] {
+  if (/\bstuds?\b/i.test(title)) return connectors;
+
+  const shafts = connectors.filter(
+    (connector) =>
+      (connector.kind === 'bar' || connector.kind === 'axle') &&
+      (connector.slideLengthLDU ?? 0) >= 6
+  );
+  if (shafts.length === 0) return connectors;
+
+  return connectors.filter((connector) => {
+    if (connector.kind !== 'stud') return true;
+    const primitive = connector.primitive?.toLowerCase() ?? '';
+    if (!primitive.includes('stud2') && !primitive.includes('stud15')) {
+      return true;
+    }
+
+    const position = vec3(connector.localPosition);
+    for (const shaft of shafts) {
+      const axis = vec3(shaft.localAxis).normalize();
+      const offset = position.clone().sub(vec3(shaft.localPosition));
+      const axial = offset.dot(axis);
+      const half = (shaft.slideLengthLDU ?? 0) / 2;
+      const margin = 14;
+      const nearStart = axial <= -half + margin && axial >= -half - margin;
+      const nearFinish = axial >= half - margin && axial <= half + margin;
+      if (!nearStart && !nearFinish) continue;
+
+      const perpendicular = offset
+        .clone()
+        .sub(axis.clone().multiplyScalar(axial));
+      if (perpendicular.length() <= 12) return false;
+    }
+
+    return true;
+  });
+}
+
 function inferConnectors(part: LegoPartDefinition): PartConnector[] {
   if (part.isFlexible) return [];
   if (isRegistryAuthoritative(part)) return [];
@@ -1464,7 +2219,7 @@ function inferConnectors(part: LegoPartDefinition): PartConnector[] {
   const isAxle = /\baxle\b/.test(part.name.toLowerCase());
   const isBar = /\bbar\b|\brod\b|antenna/i.test(part.name);
   const isBeam = /beam/.test(text);
-  const isWheelPin = /wheel pin|axle pin/i.test(part.name);
+  const isWheelPin = /wheel pin/i.test(part.name);
   const isWheelHole = /wheel.*(hole|hub)|rim/i.test(part.name);
 
   const studKind: ConnectorKind = isDuplo ? 'duplo_stud' : 'stud';
@@ -1510,40 +2265,23 @@ function inferConnectors(part: LegoPartDefinition): PartConnector[] {
   }
 
   const shouldInferAntiStuds =
-    !isTile &&
     !isBase &&
     !isPin &&
     !isAxle &&
     !isBar &&
     !isWheelPin &&
     !isWheelHole &&
-    (part.hasStuds || isTechnic || /brick|plate|technic/i.test(text));
+    (part.hasStuds ||
+      isTechnic ||
+      /brick|plate|technic|tile|slope|arch|wedge|curved|round/i.test(text));
 
   if (shouldInferAntiStuds) {
-    const positions: Array<[number, number]> = [];
-    if (nx >= 2 && nz >= 2) {
-      for (let ix = 0; ix < nx - 1; ix++) {
-        for (let iz = 0; iz < nz - 1; iz++) {
-          positions.push([
-            (ix - (nx - 2) / 2) * pitch,
-            (iz - (nz - 2) / 2) * pitch,
-          ]);
-        }
+    for (let ix = 0; ix < nx; ix++) {
+      for (let iz = 0; iz < nz; iz++) {
+        const x = (ix - (nx - 1) / 2) * pitch;
+        const z = (iz - (nz - 1) / 2) * pitch;
+        add(antiKind, new THREE.Vector3(x, 0, z), new THREE.Vector3(0, -1, 0));
       }
-    } else if (nx === 1 && nz >= 2) {
-      for (let iz = 0; iz < nz - 1; iz++) {
-        positions.push([0, (iz - (nz - 2) / 2) * pitch]);
-      }
-    } else if (nz === 1 && nx >= 2) {
-      for (let ix = 0; ix < nx - 1; ix++) {
-        positions.push([(ix - (nx - 2) / 2) * pitch, 0]);
-      }
-    } else {
-      positions.push([0, 0]);
-    }
-
-    for (const [x, z] of positions) {
-      add(antiKind, new THREE.Vector3(x, 0, z), new THREE.Vector3(0, -1, 0));
     }
   }
 
@@ -1651,6 +2389,7 @@ function inferConnectors(part: LegoPartDefinition): PartConnector[] {
 
 async function extractPartConnectors(part: LegoPartDefinition): Promise<PartConnector[]> {
   const preload = await preloadLDrawPart(part.id);
+  const title = ldrawPartTitle(preload.rootText);
   const parsed = parsePrimitiveTree(preload.rootPath, preload.rootText, preload.files);
   const yMax = parsed.yMax || part.lduSize.y;
   const systemScale = parsed.instances.some((instance) => isDuploStudPrimitive(instance.path))
@@ -1676,7 +2415,60 @@ async function extractPartConnectors(part: LegoPartDefinition): Promise<PartConn
     );
   }
 
-  connectors.push(...buildRegistryConnectors(part, systemScale, connectors.length));
+  const partCenter = partBounds
+    ? new THREE.Vector3()
+        .addVectors(partBounds.min, partBounds.max)
+        .multiplyScalar(0.5)
+    : new THREE.Vector3(0, part.lduSize.y / 2, 0);
+  const pinConnectors = connectors.filter(
+    (connector) => connector.kind === 'technic_pin'
+  );
+  if (pinConnectors.length > 1) {
+    const filtered = connectors.filter((connector) => {
+      if (connector.kind !== 'technic_pin') return true;
+      const position = vec3(connector.localPosition);
+      const normal = vec3(connector.localNormal);
+      return position.clone().sub(partCenter).dot(normal) > -0.5;
+    });
+    connectors.splice(0, connectors.length, ...filtered);
+  }
+
+  connectors.push(
+    ...extractBarConnectors(parsed, systemScale, yMax, connectors.length)
+  );
+  connectors.splice(
+    0,
+    connectors.length,
+    ...suppressHollowStudsAtShaftEnds(connectors, title)
+  );
+  const registry = buildRegistryConnectors(part, systemScale, connectors.length);
+  if (registry.some((connector) => connector.kind === 'bar' || connector.kind === 'bar_hole')) {
+    const withoutCoveredBars = connectors.filter(
+      (connector) =>
+        !registry.some((entry) => isBarCoveredByRegistry(connector, entry))
+    );
+    connectors.splice(0, connectors.length, ...withoutCoveredBars);
+  }
+  connectors.push(...registry);
+  connectors.push(
+    ...extractClipFallbackConnectors(
+      parsed,
+      part,
+      title,
+      systemScale,
+      yMax,
+      connectors.length,
+      connectors
+    )
+  );
+  connectors.push(
+    ...buildAntiStudGrid(part, systemScale, partBounds, connectors, connectors.length)
+  );
+  connectors.splice(
+    0,
+    connectors.length,
+    ...mergeAxleConnectors(connectors, connectors.length)
+  );
   const studTops = connectors.filter(
     (connector) =>
       connector.kind === 'stud' &&
