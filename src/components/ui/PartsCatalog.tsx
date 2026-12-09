@@ -1,15 +1,23 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { Search, Plus, ChevronDown, MousePointerClick, Database } from 'lucide-react';
 import { getPartsCatalog, comparePartsByRelevance } from '../../ldraw/partsCatalogService';
 import { LEGO_PARTS_CATALOG } from '../../ldraw/partsData';
 import { PartThumbnail } from './PartThumbnail';
-import type { LegoPartDefinition } from '../../types/lego';
+import {
+  cancelAllPendingPartThumbnails,
+  pauseThumbnailQueue,
+  resumeThumbnailQueue,
+} from '../../ldraw/partThumbnailRenderer';
+import type { LegoPartDefinition, PartsCatalogUiState } from '../../types/lego';
 
 interface PartsCatalogProps {
   onAddPart: (part: LegoPartDefinition) => void;
   activeColorCode: number;
   activeColorHex: string;
   placingPartId?: string | null;
+  catalogState: PartsCatalogUiState;
+  onCatalogStateChange: (patch: Partial<PartsCatalogUiState>) => void;
+  isActive?: boolean;
 }
 
 /**
@@ -83,19 +91,31 @@ const CATEGORIES_LIST: Array<{ key: string; label: string; icon: string }> = [
   { key: 'Windscreens And Cockpits', label: 'Windscreens And Cockpits', icon: '🪟' },
 ];
 
+const ROW_HEIGHT = 104;
+const CARD_HEIGHT = 96;
+const LIST_PADDING = 12;
+const OVERSCAN_ROWS = 6;
+
 export const PartsCatalog: React.FC<PartsCatalogProps> = ({
   onAddPart,
   activeColorCode,
   activeColorHex,
   placingPartId = null,
+  catalogState,
+  onCatalogStateChange,
+  isActive = true,
 }) => {
-  const [search, setSearch] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState<string>('Todos');
   const [allParts, setAllParts] = useState<LegoPartDefinition[]>(() =>
     [...LEGO_PARTS_CATALOG].sort(comparePartsByRelevance)
   );
   const [isLoading, setIsLoading] = useState<boolean>(true);
-  const [displayLimit, setDisplayLimit] = useState<number>(40);
+  const [scrollTop, setScrollTop] = useState<number>(catalogState.scrollTop);
+  const [viewportHeight, setViewportHeight] = useState<number>(480);
+  const [catalogEpoch, setCatalogEpoch] = useState<number>(0);
+
+  const listRef = useRef<HTMLDivElement>(null);
+
+  const { searchQuery, selectedCategory } = catalogState;
 
   // Carregar índice oficial LDraw (parts.lst) sob demanda
   useEffect(() => {
@@ -121,7 +141,7 @@ export const PartsCatalog: React.FC<PartsCatalogProps> = ({
 
   // Filtragem ultra-otimizada
   const filteredParts = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = searchQuery.trim().toLowerCase();
     return allParts.filter((part) => {
       const matchesCategory =
         selectedCategory === 'Todos' || part.category === selectedCategory;
@@ -135,30 +155,104 @@ export const PartsCatalog: React.FC<PartsCatalogProps> = ({
         part.description.toLowerCase().includes(q)
       );
     });
-  }, [allParts, selectedCategory, search]);
+  }, [allParts, selectedCategory, searchQuery]);
 
-  const handleSearchChange = (val: string) => {
-    setSearch(val);
-    setDisplayLimit(40);
-  };
+  useEffect(() => {
+    const node = listRef.current;
+    if (!node) return;
 
-  const handleCategoryChange = (cat: string) => {
-    setSelectedCategory(cat);
-    setDisplayLimit(40);
-  };
+    const updateViewport = () => {
+      setViewportHeight(node.clientHeight);
+    };
 
-  const visibleParts = useMemo(() => {
-    return filteredParts.slice(0, displayLimit);
-  }, [filteredParts, displayLimit]);
+    updateViewport();
+    window.addEventListener('resize', updateViewport);
 
-  const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
-    const target = e.currentTarget;
-    if (target.scrollHeight - target.scrollTop <= target.clientHeight + 160) {
-      if (displayLimit < filteredParts.length) {
-        setDisplayLimit((prev) => Math.min(prev + 40, filteredParts.length));
-      }
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateViewport) : null;
+    observer?.observe(node);
+
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', updateViewport);
+    };
+  }, []);
+
+  // Restaura a rolagem persistida ao reativar a aba Peças.
+  useEffect(() => {
+    if (!isActive) return;
+    const node = listRef.current;
+    if (!node) return;
+    node.scrollTop = catalogState.scrollTop;
+    setScrollTop(catalogState.scrollTop);
+  }, [isActive, catalogState.scrollTop]);
+
+  // Trocar categoria ou busca sempre volta ao topo da lista.
+  useEffect(() => {
+    const node = listRef.current;
+    if (!node) return;
+    node.scrollTop = 0;
+    setScrollTop(0);
+  }, [selectedCategory, searchQuery]);
+
+  useEffect(() => {
+    if (isActive) {
+      resumeThumbnailQueue();
+      return;
     }
-  };
+
+    pauseThumbnailQueue();
+    cancelAllPendingPartThumbnails();
+
+    const node = listRef.current;
+    if (node) {
+      onCatalogStateChange({ scrollTop: node.scrollTop });
+    }
+  }, [isActive, onCatalogStateChange]);
+
+  useEffect(() => {
+    const listNode = listRef.current;
+    return () => {
+      if (listNode) {
+        onCatalogStateChange({ scrollTop: listNode.scrollTop });
+      }
+      cancelAllPendingPartThumbnails();
+    };
+  }, [onCatalogStateChange]);
+
+  const handleSearchChange = useCallback(
+    (val: string) => {
+      cancelAllPendingPartThumbnails();
+      setCatalogEpoch((epoch) => epoch + 1);
+      onCatalogStateChange({ searchQuery: val, scrollTop: 0 });
+    },
+    [onCatalogStateChange]
+  );
+
+  const handleCategoryChange = useCallback(
+    (cat: string) => {
+      cancelAllPendingPartThumbnails();
+      setCatalogEpoch((epoch) => epoch + 1);
+      onCatalogStateChange({ selectedCategory: cat, scrollTop: 0 });
+    },
+    [onCatalogStateChange]
+  );
+
+  const handleScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    setScrollTop(e.currentTarget.scrollTop);
+  }, []);
+
+  const windowStart = Math.max(
+    0,
+    Math.floor((scrollTop - LIST_PADDING) / ROW_HEIGHT) - OVERSCAN_ROWS
+  );
+  const windowEnd = Math.min(
+    filteredParts.length,
+    Math.ceil((scrollTop + viewportHeight - LIST_PADDING) / ROW_HEIGHT) + OVERSCAN_ROWS
+  );
+  const windowedParts = filteredParts.slice(windowStart, windowEnd);
+  const totalListHeight = filteredParts.length * ROW_HEIGHT + LIST_PADDING * 2;
+  const centerIndex = (windowStart + windowEnd) / 2;
 
   return (
     <div className="flex flex-col h-full text-xs">
@@ -181,7 +275,7 @@ export const PartsCatalog: React.FC<PartsCatalogProps> = ({
           <input
             type="text"
             placeholder="Buscar peça ou código (ex: 3001, technic, slope)..."
-            value={search}
+            value={searchQuery}
             onChange={(e) => handleSearchChange(e.target.value)}
             className="w-full bg-[#16161b] border border-[#34343f] rounded-md pl-8 pr-3 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-amber-500 focus:ring-1 focus:ring-amber-500/40 transition-colors"
           />
@@ -214,98 +308,104 @@ export const PartsCatalog: React.FC<PartsCatalogProps> = ({
         </div>
       </div>
 
-      {/* Lista de Peças com Rolagem Infinita e Lazy Loading */}
-      <div
-        onScroll={handleScroll}
-        className="flex-1 overflow-y-auto p-3 space-y-2"
-      >
-        {visibleParts.map((part) => {
-          const isCurrentlyPlacing = placingPartId === part.id;
+      {/* Lista de Peças Virtualizada (janela deslizante + limpeza imediata de fora da tela) */}
+      <div ref={listRef} onScroll={handleScroll} className="flex-1 overflow-y-auto">
+        {filteredParts.length === 0 && !isLoading ? (
+          <div className="text-center py-8 text-zinc-500">
+            Nenhuma peça encontrada com "{searchQuery}".
+          </div>
+        ) : (
+          <div className="relative mx-3" style={{ height: totalListHeight }}>
+            {windowedParts.map((part, offset) => {
+              const index = windowStart + offset;
+              const isCurrentlyPlacing = placingPartId === part.id;
+              const priority = 100 - Math.min(99, Math.abs(index - centerIndex));
 
-          return (
-            <div
-              key={part.id}
-              onClick={() => onAddPart(part)}
-              className={`border rounded-lg p-2.5 transition-all group flex flex-col gap-2 shadow-sm cursor-pointer ${
-                isCurrentlyPlacing
-                  ? 'bg-amber-500/15 border-amber-500 ring-1 ring-amber-500/50'
-                  : 'bg-[#24242c] hover:bg-[#2c2c36] border-[#353540] hover:border-amber-500/50'
-              }`}
-              title="Clique para grudar no cursor e posicionar na viewport"
-            >
-              <div className="flex items-start justify-between">
-                <div className="flex items-center gap-2.5">
-                  <div className="relative w-11 h-11 shrink-0">
-                    <PartThumbnail
-                      partId={part.id}
-                      partName={part.name}
-                      activeColorCode={activeColorCode}
-                      className="w-full h-full"
-                    />
-                    <span
-                      className="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full border border-white/50 shadow"
-                      style={{ backgroundColor: activeColorHex }}
-                      title="Cor ativa para posicionamento"
-                    />
-                  </div>
-                  <div>
-                    <h4 className="font-semibold text-zinc-200 text-xs flex items-center gap-1.5 line-clamp-1">
-                      {part.name}
-                      <span className="font-mono text-[10px] text-zinc-400 bg-[#191920] px-1 rounded border border-[#30303a] shrink-0">
-                        #{part.id}
+              return (
+                <div
+                  key={`${catalogEpoch}:${part.id}`}
+                  className="absolute left-0 right-0"
+                  style={{
+                    top: LIST_PADDING + index * ROW_HEIGHT,
+                    height: CARD_HEIGHT,
+                  }}
+                >
+                  <div
+                    onClick={() => onAddPart(part)}
+                    className={`border rounded-lg p-2.5 transition-all group flex flex-col gap-2 shadow-sm cursor-pointer h-full overflow-hidden ${
+                      isCurrentlyPlacing
+                        ? 'bg-amber-500/15 border-amber-500 ring-1 ring-amber-500/50'
+                        : 'bg-[#24242c] hover:bg-[#2c2c36] border-[#353540] hover:border-amber-500/50'
+                    }`}
+                    title="Clique para grudar no cursor e posicionar na viewport"
+                  >
+                    <div className="flex items-start justify-between">
+                      <div className="flex items-center gap-2.5">
+                        <div className="relative w-11 h-11 shrink-0">
+                          <PartThumbnail
+                            partId={part.id}
+                            partName={part.name}
+                            activeColorCode={activeColorCode}
+                            className="w-full h-full"
+                            isActive={isActive}
+                            priority={priority}
+                            requestEpoch={catalogEpoch}
+                          />
+                          <span
+                            className="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full border border-white/50 shadow"
+                            style={{ backgroundColor: activeColorHex }}
+                            title="Cor ativa para posicionamento"
+                          />
+                        </div>
+                        <div>
+                          <h4 className="font-semibold text-zinc-200 text-xs flex items-center gap-1.5 line-clamp-1">
+                            {part.name}
+                            <span className="font-mono text-[10px] text-zinc-400 bg-[#191920] px-1 rounded border border-[#30303a] shrink-0">
+                              #{part.id}
+                            </span>
+                          </h4>
+                          <span className="text-[10px] text-zinc-400 flex items-center gap-1">
+                            <span>{part.dimensions.studsX}x{part.dimensions.studsZ} studs</span>
+                            <span>•</span>
+                            <span className="text-amber-400/90 font-medium">{part.category}</span>
+                            {part.isFlexible && (
+                              <>
+                                <span>•</span>
+                                <span className="text-cyan-400 text-[9px] uppercase font-bold">Flexível</span>
+                              </>
+                            )}
+                          </span>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onAddPart(part);
+                        }}
+                        className={`p-1.5 rounded transition-all shadow-sm flex items-center gap-1 ${
+                          isCurrentlyPlacing
+                            ? 'bg-amber-500 text-zinc-950 font-semibold'
+                            : 'bg-amber-600 hover:bg-amber-500 text-white'
+                        }`}
+                        title="Posicionar na viewport (estilo Bricklink Studio)"
+                      >
+                        {isCurrentlyPlacing ? <MousePointerClick size={14} /> : <Plus size={14} />}
+                      </button>
+                    </div>
+
+                    {/* Informações LDraw */}
+                    <div className="bg-[#1a1a20] px-2 py-1 rounded text-[10px] text-zinc-400 font-mono flex items-center justify-between border border-[#2b2b35]">
+                      <span>LDU: {part.lduSize.x}×{part.lduSize.y}×{part.lduSize.z}</span>
+                      <span className={part.hasStuds ? 'text-amber-400/90 font-sans' : 'text-zinc-500 font-sans'}>
+                        {part.hasStuds ? 'Com pinos' : part.isFlexible ? 'Flexível (Spline)' : 'Sem pinos'}
                       </span>
-                    </h4>
-                    <span className="text-[10px] text-zinc-400 flex items-center gap-1">
-                      <span>{part.dimensions.studsX}x{part.dimensions.studsZ} studs</span>
-                      <span>•</span>
-                      <span className="text-amber-400/90 font-medium">{part.category}</span>
-                      {part.isFlexible && (
-                        <>
-                          <span>•</span>
-                          <span className="text-cyan-400 text-[9px] uppercase font-bold">Flexível</span>
-                        </>
-                      )}
-                    </span>
+                    </div>
                   </div>
                 </div>
-
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onAddPart(part);
-                  }}
-                  className={`p-1.5 rounded transition-all shadow-sm flex items-center gap-1 ${
-                    isCurrentlyPlacing
-                      ? 'bg-amber-500 text-zinc-950 font-semibold'
-                      : 'bg-amber-600 hover:bg-amber-500 text-white'
-                  }`}
-                  title="Posicionar na viewport (estilo Bricklink Studio)"
-                >
-                  {isCurrentlyPlacing ? <MousePointerClick size={14} /> : <Plus size={14} />}
-                </button>
-              </div>
-
-              {/* Informações LDraw */}
-              <div className="bg-[#1a1a20] px-2 py-1 rounded text-[10px] text-zinc-400 font-mono flex items-center justify-between border border-[#2b2b35]">
-                <span>LDU: {part.lduSize.x}×{part.lduSize.y}×{part.lduSize.z}</span>
-                <span className={part.hasStuds ? 'text-amber-400/90 font-sans' : 'text-zinc-500 font-sans'}>
-                  {part.hasStuds ? 'Com pinos' : part.isFlexible ? 'Flexível (Spline)' : 'Sem pinos'}
-                </span>
-              </div>
-            </div>
-          );
-        })}
-
-        {visibleParts.length < filteredParts.length && (
-          <div className="text-center py-2 text-[11px] text-zinc-500">
-            Rolando para carregar mais ({visibleParts.length} de {filteredParts.length})...
-          </div>
-        )}
-
-        {filteredParts.length === 0 && !isLoading && (
-          <div className="text-center py-8 text-zinc-500">
-            Nenhuma peça encontrada com "{search}".
+              );
+            })}
           </div>
         )}
       </div>

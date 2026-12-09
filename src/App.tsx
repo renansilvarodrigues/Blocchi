@@ -14,6 +14,7 @@ import type {
   LegoPartDefinition,
   ActivePlacement,
   ConnectModeState,
+  PartsCatalogUiState,
 } from './types/lego';
 import { getPartDefinitionOrFallback } from './ldraw/partsCatalogService';
 import { getLDrawColor } from './ldraw/colors';
@@ -52,6 +53,11 @@ export function App() {
   const [connectMode, setConnectMode] = useState<ConnectModeState | null>(null);
 
   const [activeSidebarTab, setActiveSidebarTab] = useState<'parts' | 'colors' | 'inspector'>('parts');
+  const [partsCatalogState, setPartsCatalogState] = useState<PartsCatalogUiState>({
+    searchQuery: '',
+    selectedCategory: 'Todos',
+    scrollTop: 0,
+  });
   const [activeWorkspace, setActiveWorkspace] = useState<string>('Montagem');
   const [engineMode, setEngineMode] = useState<'procedural' | 'ldraw'>('procedural');
   const [currentProjectName, setCurrentProjectName] = useState<string>('blocchi_model.ldr');
@@ -402,6 +408,13 @@ export function App() {
   const handleCancelConnect = useCallback(() => {
     setConnectMode(null);
   }, []);
+
+  const handlePartsCatalogStateChange = useCallback(
+    (patch: Partial<PartsCatalogUiState>) => {
+      setPartsCatalogState((prev) => ({ ...prev, ...patch }));
+    },
+    []
+  );
 
   // Encaixar rigorosamente aos pinos inferiores ou mesa (Snap to Studs) para selecionadas
   const handleSnapSelectedToStuds = useCallback(() => {
@@ -766,6 +779,8 @@ export function App() {
           onChangeTab={setActiveSidebarTab}
           onAddPart={handleStartPlacement}
           placingPartId={activePlacement?.partDef.id}
+          catalogState={partsCatalogState}
+          onCatalogStateChange={handlePartsCatalogStateChange}
           activeColorCode={activeColorCode}
           activeColorHex={activeColor.hex}
           onSelectColor={handleSelectColor}

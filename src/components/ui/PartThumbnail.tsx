@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Box } from 'lucide-react';
 import {
+  cancelPartThumbnail,
   getCachedPartThumbnail,
   requestPartThumbnail,
 } from '../../ldraw/partThumbnailRenderer';
@@ -10,6 +11,9 @@ interface PartThumbnailProps {
   partName: string;
   activeColorCode: number;
   className?: string;
+  isActive?: boolean;
+  priority?: number;
+  requestEpoch?: number;
 }
 
 export const PartThumbnail: React.FC<PartThumbnailProps> = ({
@@ -17,8 +21,12 @@ export const PartThumbnail: React.FC<PartThumbnailProps> = ({
   partName,
   activeColorCode,
   className = 'w-11 h-11',
+  isActive = true,
+  priority = 0,
+  requestEpoch = 0,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const priorityRef = useRef(priority);
   const [isVisible, setIsVisible] = useState(
     () => typeof IntersectionObserver === 'undefined'
   );
@@ -37,42 +45,54 @@ export const PartThumbnail: React.FC<PartThumbnailProps> = ({
   const hasFailed = isCurrentRequest ? state.failed : false;
 
   useEffect(() => {
-    if (isVisible) return;
+    priorityRef.current = priority;
+  }, [priority]);
 
+  useEffect(() => {
     const node = containerRef.current;
     if (!node) return;
 
+    if (typeof IntersectionObserver === 'undefined') {
+      return;
+    }
+
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setIsVisible(true);
-          observer.disconnect();
-        }
+        const visible = entries.some((entry) => entry.isIntersecting);
+        setIsVisible(visible);
       },
-      { root: null, rootMargin: '120px 0px', threshold: 0.01 }
+      { root: null, rootMargin: '96px 0px', threshold: 0.01 }
     );
 
     observer.observe(node);
     return () => observer.disconnect();
-  }, [isVisible]);
+  }, []);
 
   useEffect(() => {
-    if (!isVisible || hasFailed) return;
+    if (!isActive || !isVisible || hasFailed) return;
 
-    const cached = getCachedPartThumbnail(partId, activeColorCode);
-    if (cached || thumbnail) return;
+    let isCurrent = true;
 
-    let isActive = true;
-
-    requestPartThumbnail(partId, activeColorCode).then((dataUrl) => {
-      if (!isActive) return;
+    requestPartThumbnail(partId, activeColorCode, {
+      priority: priorityRef.current,
+    }).then((dataUrl) => {
+      if (!isCurrent) return;
       setState({ key: requestKey, thumbnail: dataUrl, failed: !dataUrl });
     });
 
     return () => {
-      isActive = false;
+      isCurrent = false;
+      cancelPartThumbnail(partId, activeColorCode);
     };
-  }, [isVisible, thumbnail, hasFailed, partId, activeColorCode, requestKey]);
+  }, [
+    isActive,
+    isVisible,
+    hasFailed,
+    partId,
+    activeColorCode,
+    requestKey,
+    requestEpoch,
+  ]);
 
   return (
     <div

@@ -152,6 +152,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const connectorDebugGroupRef = useRef<THREE.Group | null>(null);
   const connectMarkersRef = useRef<THREE.Mesh[]>([]);
   const hoveredConnectMarkerRef = useRef<THREE.Mesh | null>(null);
+  const renderPausedRef = useRef(false);
+  const renderErrorLoggedRef = useRef(false);
+  const cameraRecoveryLoggedRef = useRef(false);
   const onSelectConnectBrickRef = useRef(onSelectConnectBrick);
   const onSelectConnectSourceRef = useRef(onSelectConnectSource);
   const onConfirmConnectRef = useRef(onConfirmConnect);
@@ -292,6 +295,65 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
+
+    const markMaterialsForReupload = (root: THREE.Object3D) => {
+      root.traverse((object) => {
+        const renderable = object as THREE.Mesh & { material?: THREE.Material | THREE.Material[] };
+        if (!renderable.material) return;
+
+        const materials = Array.isArray(renderable.material)
+          ? renderable.material
+          : [renderable.material];
+
+        for (const material of materials) {
+          if (!material) continue;
+          material.needsUpdate = true;
+
+          const textureSlots = [
+            'map',
+            'normalMap',
+            'roughnessMap',
+            'metalnessMap',
+            'emissiveMap',
+            'alphaMap',
+            'envMap',
+          ] as const;
+
+          for (const slot of textureSlots) {
+            const texture = (material as unknown as Record<string, unknown>)[slot];
+            if (texture instanceof THREE.Texture) {
+              texture.needsUpdate = true;
+            }
+          }
+        }
+      });
+
+      if (scene.environment) {
+        scene.environment.needsUpdate = true;
+      }
+    };
+
+    const handleContextLost = (event: Event) => {
+      event.preventDefault();
+      renderPausedRef.current = true;
+      console.warn(
+        '[Blocchi 3D] Contexto WebGL da viewport perdido. O loop de renderização foi pausado; ' +
+          'aguardando a restauração automática do navegador.'
+      );
+    };
+
+    const handleContextRestored = () => {
+      console.warn(
+        '[Blocchi 3D] Contexto WebGL da viewport restaurado. Reenviando materiais/texturas e retomando o loop.'
+      );
+      markMaterialsForReupload(scene);
+      renderer.shadowMap.needsUpdate = true;
+      renderPausedRef.current = false;
+      renderErrorLoggedRef.current = false;
+    };
+
+    renderer.domElement.addEventListener('webglcontextlost', handleContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', handleContextRestored);
 
     // 4. OrbitControls: Rotação livre 360 graus em todos os eixos
     const controls = new OrbitControls(camera, renderer.domElement);
@@ -674,25 +736,62 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       };
     }
 
-    // Loop de Animação
+    // Loop de Animação: o próximo frame é agendado antes de qualquer trabalho,
+    // de modo que uma exceção isolada nunca mate o loop permanentemente.
     let animationFrameId: number;
     const animate = () => {
       animationFrameId = requestAnimationFrame(animate);
-      controls.update();
 
-      if (selectionBoxesGroupRef.current) {
-        selectionBoxesGroupRef.current.children.forEach((helper) => {
-          (helper as THREE.BoxHelper).update();
-        });
+      if (renderPausedRef.current) return;
+
+      try {
+        controls.update();
+
+        const cameraIsFinite =
+          Number.isFinite(camera.position.x) &&
+          Number.isFinite(camera.position.y) &&
+          Number.isFinite(camera.position.z) &&
+          Number.isFinite(controls.target.x) &&
+          Number.isFinite(controls.target.y) &&
+          Number.isFinite(controls.target.z);
+
+        if (!cameraIsFinite) {
+          if (!cameraRecoveryLoggedRef.current) {
+            cameraRecoveryLoggedRef.current = true;
+            console.error(
+              '[Blocchi 3D] Câmera/controls target receberam NaN ou Infinity. ' +
+                'Restaurando enquadramento seguro.'
+            );
+          }
+          camera.position.set(7, 6, 8);
+          controls.target.set(0, 0.5, 0);
+          controls.update();
+        }
+
+        if (selectionBoxesGroupRef.current) {
+          selectionBoxesGroupRef.current.children.forEach((helper) => {
+            (helper as THREE.BoxHelper).update();
+          });
+        }
+
+        const snapIndicator = snapIndicatorGroupRef.current;
+        if (snapIndicator?.visible) {
+          const pulse = 1 + Math.sin(performance.now() * 0.006) * 0.08;
+          snapIndicator.scale.setScalar(pulse);
+        }
+
+        renderer.render(scene, camera);
+        renderErrorLoggedRef.current = false;
+        cameraRecoveryLoggedRef.current = false;
+      } catch (error) {
+        if (!renderErrorLoggedRef.current) {
+          renderErrorLoggedRef.current = true;
+          console.error(
+            '[Blocchi 3D] Exceção no frame de renderização. O loop continuará no próximo frame.',
+            error
+          );
+        }
       }
-
-      const snapIndicator = snapIndicatorGroupRef.current;
-      if (snapIndicator?.visible) {
-        const pulse = 1 + Math.sin(performance.now() * 0.006) * 0.08;
-        snapIndicator.scale.setScalar(pulse);
-      }
-
-      renderer.render(scene, camera);
     };
     animate();
 
@@ -708,6 +807,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     return () => {
       cancelAnimationFrame(animationFrameId);
       window.removeEventListener('resize', handleResize);
+      renderer.domElement.removeEventListener('webglcontextlost', handleContextLost);
+      renderer.domElement.removeEventListener('webglcontextrestored', handleContextRestored);
       scene.remove(snapIndicatorGroup);
       scene.remove(connectMarkersGroup);
       scene.remove(connectorDebugGroup);
@@ -818,6 +919,17 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       let loadedCount = 0;
 
       for (const brick of bricks) {
+        if (
+          !brick.position.every((value) => Number.isFinite(value)) ||
+          !brick.rotation.every((value) => Number.isFinite(value))
+        ) {
+          console.warn(
+            `[Blocchi 3D] Peça "${brick.partId}" (instância ${brick.instanceId}) ignorada: ` +
+              'posição/rotação contém NaN ou Infinity.'
+          );
+          continue;
+        }
+
         let brickMesh: THREE.Group;
         try {
           brickMesh = await loadUnifiedBrick(

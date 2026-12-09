@@ -31,12 +31,21 @@ import {
 
 let cachedLoader: LDrawLoader | null = null;
 let loaderReadyPromise: Promise<LDrawLoader> | null = null;
+let thumbnailLoader: LDrawLoader | null = null;
+let thumbnailLoaderReadyPromise: Promise<LDrawLoader> | null = null;
+
+const MAX_RAW_GEOMETRY_CACHE_ENTRIES = 96;
+const MAX_UNIFIED_PART_CACHE_ENTRIES = 160;
+const MAX_THUMBNAIL_RAW_CACHE_ENTRIES = 16;
 
 // Cache de geometrias brutas carregadas dos arquivos .dat/.ldr (compartilhado entre motores)
 const rawGeometryCache = new Map<string, THREE.Group>();
 
 // Cache de instâncias completas prontas para a cena (chave: partId_color_engine_wireframe)
 const unifiedPartCache = new Map<string, THREE.Group>();
+
+// Cache de geometria leve (sem smooth normals) usada exclusivamente pelas miniaturas.
+const thumbnailRawGeometryCache = new Map<string, THREE.Group>();
 
 // Cache de materiais físicos do ABS Studio
 const absMaterialCache = new Map<string, THREE.MeshPhysicalMaterial>();
@@ -83,16 +92,10 @@ function registerEdgeMaterialPair(
   >).set(edgeMaterial, conditionalMaterial);
 }
 
-/**
- * Obtém ou inicializa o LDrawLoader configurado com materiais condicionais,
- * diretivas do LDConfig.ldr e caminho oficial da biblioteca LDraw (/ldraw/).
- */
-export function getInitializedLDrawLoader(): LDrawLoader {
-  if (cachedLoader) return cachedLoader;
-
-  const loader = new LDrawLoader();
+function initializeLDrawLoader(loader: LDrawLoader, smoothNormals: boolean): LDrawLoader {
   loader.setConditionalLineMaterial(LDrawConditionalLineMaterial);
   loader.addDefaultMaterials();
+  loader.smoothNormals = smoothNormals;
 
   // Usa ${import.meta.env.BASE_URL}ldraw/ (localhost e subpasta do GitHub Pages)
   // e força todos os fetches internos do loader para lowercase.
@@ -144,6 +147,17 @@ export function getInitializedLDrawLoader(): LDrawLoader {
     mainMaterial.color.set('#C91A09');
   }
 
+  return loader;
+}
+
+/**
+ * Obtém ou inicializa o LDrawLoader configurado com materiais condicionais,
+ * diretivas do LDConfig.ldr e caminho oficial da biblioteca LDraw (/ldraw/).
+ */
+export function getInitializedLDrawLoader(): LDrawLoader {
+  if (cachedLoader) return cachedLoader;
+
+  const loader = initializeLDrawLoader(new LDrawLoader(), true);
   loaderReadyPromise = attachLDrawFileMap(loader).then(() => loader);
 
   cachedLoader = loader;
@@ -156,6 +170,58 @@ async function getReadyLDrawLoader(): Promise<LDrawLoader> {
     loaderReadyPromise = attachLDrawFileMap(loader).then(() => loader);
   }
   return loaderReadyPromise;
+}
+
+/**
+ * Loader dedicado às miniaturas: geometria sem smooth normals, separada do
+ * cache do loader principal para nunca degradar a viewport.
+ */
+function getInitializedThumbnailLoader(): LDrawLoader {
+  if (thumbnailLoader) return thumbnailLoader;
+
+  const loader = initializeLDrawLoader(new LDrawLoader(), false);
+  thumbnailLoaderReadyPromise = attachLDrawFileMap(loader).then(() => loader);
+  thumbnailLoader = loader;
+  return loader;
+}
+
+async function getReadyThumbnailLoader(): Promise<LDrawLoader> {
+  getInitializedThumbnailLoader();
+  if (!thumbnailLoaderReadyPromise) {
+    thumbnailLoaderReadyPromise = attachLDrawFileMap(getInitializedThumbnailLoader()).then(
+      () => getInitializedThumbnailLoader()
+    );
+  }
+  return thumbnailLoaderReadyPromise;
+}
+
+function touchCacheEntry<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const value = map.get(key);
+  if (value === undefined) return undefined;
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
+
+function disposeGroupGeometries(root: THREE.Object3D): void {
+  root.traverse((child) => {
+    const geometry = (child as THREE.Mesh).geometry as THREE.BufferGeometry | undefined;
+    if (geometry) geometry.dispose();
+  });
+}
+
+function trimCache<K, V>(
+  map: Map<K, V>,
+  maxEntries: number,
+  dispose: (value: V) => void
+): void {
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    const value = map.get(oldestKey);
+    map.delete(oldestKey);
+    if (value !== undefined) dispose(value);
+  }
 }
 
 const MAIN_COLOUR_CODE = '16';
@@ -692,6 +758,77 @@ function measureGroup(
   };
 }
 
+function attributeHasOnlyFiniteValues(
+  attribute: THREE.BufferAttribute | THREE.InterleavedBufferAttribute | undefined
+): boolean {
+  if (!attribute) return false;
+
+  const array = attribute.array as ArrayLike<number>;
+  if (!array || array.length === 0) return false;
+
+  for (let i = 0; i < array.length; i++) {
+    if (!Number.isFinite(array[i])) return false;
+  }
+  return true;
+}
+
+/**
+ * Remove malhas com atributos NaN/Infinity ou geometria vazia antes que a
+ * geometria chegue à cena, ao frustum culling ou ao cálculo de bounding box.
+ * Falha explicitamente quando a peça inteira é inválida.
+ */
+export function sanitizeLoadedGroupGeometry(group: THREE.Object3D, partId: string): void {
+  let validMeshCount = 0;
+  const invalidObjects: THREE.Object3D[] = [];
+
+  group.traverse((child) => {
+    const geometry = (child as THREE.Mesh).geometry as THREE.BufferGeometry | undefined;
+    if (!geometry) return;
+
+    const position = geometry.getAttribute('position');
+    const normal = geometry.getAttribute('normal');
+
+    if (
+      !position ||
+      position.count === 0 ||
+      !attributeHasOnlyFiniteValues(position) ||
+      (normal !== undefined && !attributeHasOnlyFiniteValues(normal))
+    ) {
+      invalidObjects.push(child);
+      return;
+    }
+
+    if ((child as THREE.Mesh).isMesh) validMeshCount++;
+  });
+
+  for (const invalid of invalidObjects) {
+    invalid.removeFromParent();
+  }
+
+  if (validMeshCount === 0) {
+    throw new Error(
+      `[LDraw] A peça "${partId}" não possui nenhuma malha com geometria finita e renderizável.`
+    );
+  }
+
+  group.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(group);
+  const bounds = [
+    box.min.x,
+    box.min.y,
+    box.min.z,
+    box.max.x,
+    box.max.y,
+    box.max.z,
+  ];
+
+  if (box.isEmpty() || bounds.some((value) => !Number.isFinite(value))) {
+    throw new Error(
+      `[LDraw] A peça "${partId}" produziu um bounding box inválido (NaN/Infinity).`
+    );
+  }
+}
+
 /**
  * Finaliza o THREE.Group com o sistema de coordenadas e escala universais do Blocchi 3D.
  * A base da malha real é alinhada a Y = 0 e as dimensões medidas são anexadas
@@ -704,6 +841,8 @@ function finalizeLoadedGroup(
   engineMode: 'procedural' | 'ldraw',
   hasStuds: boolean
 ): THREE.Group {
+  sanitizeLoadedGroupGeometry(group, partId);
+
   const wrapper = new THREE.Group();
   wrapper.name = `${engineMode}_${partId}_${colorCode}`;
 
@@ -736,13 +875,24 @@ function finalizeLoadedGroup(
   return wrapper;
 }
 
+let parseQueue: Promise<void> = Promise.resolve();
+
+function serializeParse<T>(task: () => Promise<T>): Promise<T> {
+  const result = parseQueue.then(task, task);
+  parseQueue = result.then(
+    () => undefined,
+    () => undefined
+  );
+  return result;
+}
+
 /**
  * Carrega a geometria bruta do arquivo LDraw (.dat ou .ldr), com
  * pré-carregamento recursivo de dependências e texturas.
  */
 async function fetchRawLDrawGeometry(cleanId: string): Promise<THREE.Group> {
   const key = cleanId.toLowerCase();
-  const cached = rawGeometryCache.get(key);
+  const cached = touchCacheEntry(rawGeometryCache, key);
   if (cached) {
     return cached.clone(true);
   }
@@ -750,15 +900,17 @@ async function fetchRawLDrawGeometry(cleanId: string): Promise<THREE.Group> {
   const loader = await getReadyLDrawLoader();
   const preload = await preloadLDrawPart(cleanId);
 
-  registerTexmapMaterials(loader, preload.texmaps.values());
-  installPreloadedFiles(loader, preload.files);
-
   let group: THREE.Group;
   try {
-    // Parse interno: evita o material pass prematuro do `load()` e preserva
-    // os códigos de cor para aplicar a cor escolhida depois.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    group = await (loader as any).partsCache.parseModel(preload.rootText);
+    group = await serializeParse(async () => {
+      registerTexmapMaterials(loader, preload.texmaps.values());
+      installPreloadedFiles(loader, preload.files);
+
+      // Parse interno: evita o material pass prematuro do `load()` e preserva
+      // os códigos de cor para aplicar a cor escolhida depois.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return (loader as any).partsCache.parseModel(preload.rootText) as Promise<THREE.Group>;
+    });
   } catch (error) {
     throw new Error(
       `[LDraw] O parser falhou ao montar a árvore da peça "${cleanId}" ` +
@@ -777,7 +929,136 @@ async function fetchRawLDrawGeometry(cleanId: string): Promise<THREE.Group> {
   }
 
   rawGeometryCache.set(key, group.clone(true));
+  trimCache(rawGeometryCache, MAX_RAW_GEOMETRY_CACHE_ENTRIES, disposeGroupGeometries);
   return group;
+}
+
+async function fetchThumbnailRawGeometry(cleanId: string): Promise<THREE.Group> {
+  const key = cleanId.toLowerCase();
+
+  const thumbnailCached = touchCacheEntry(thumbnailRawGeometryCache, key);
+  if (thumbnailCached) {
+    return thumbnailCached.clone(true);
+  }
+
+  const sceneCached = touchCacheEntry(rawGeometryCache, key);
+  if (sceneCached) {
+    return sceneCached.clone(true);
+  }
+
+  const loader = await getReadyThumbnailLoader();
+  const preload = await preloadLDrawPart(cleanId);
+
+  let group: THREE.Group;
+  try {
+    group = await serializeParse(async () => {
+      registerTexmapMaterials(loader, preload.texmaps.values());
+      installPreloadedFiles(loader, preload.files);
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return (loader as any).partsCache.parseModel(preload.rootText) as Promise<THREE.Group>;
+    });
+  } catch (error) {
+    throw new Error(
+      `[LDraw] O parser de miniaturas falhou ao montar a peça "${cleanId}" ` +
+        `(arquivo raiz: "${preload.rootPath}").`,
+      { cause: error }
+    );
+  }
+
+  if (!group || group.children.length === 0) {
+    throw new Error(
+      `[LDraw] A peça "${cleanId}" não produziu geometria renderizável para a miniatura.`
+    );
+  }
+
+  thumbnailRawGeometryCache.set(key, group.clone(true));
+  trimCache(
+    thumbnailRawGeometryCache,
+    MAX_THUMBNAIL_RAW_CACHE_ENTRIES,
+    disposeGroupGeometries
+  );
+  return group;
+}
+
+function getThumbnailMaterial(
+  cache: Map<number, THREE.MeshStandardMaterial>,
+  colorCode: number
+): THREE.MeshStandardMaterial {
+  const cached = cache.get(colorCode);
+  if (cached) return cached;
+
+  const color = getLDrawColor(colorCode);
+  const isTransparent = Boolean(color.isTrans || color.category === 'transparent');
+  const material = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(color.hex),
+    roughness: 0.45,
+    metalness: color.category === 'metallic' ? 0.6 : 0.05,
+    transparent: isTransparent,
+    opacity: isTransparent ? 0.75 : 1,
+    side: THREE.DoubleSide,
+  });
+  material.userData.thumbnailOwned = true;
+  cache.set(colorCode, material);
+  return material;
+}
+
+/**
+ * Pipeline leve exclusivo para miniaturas: sem smooth normals, sem
+ * LineSegments/linhas condicionais, sem outlines de estúdio e sem o extrator
+ * recursivo de conectores de snap.
+ */
+export async function loadPartThumbnailModel(
+  partId: string,
+  colorCode: number
+): Promise<{ group: THREE.Group; dispose: () => void }> {
+  const cleanId = partId.replace(/\.dat$/i, '').trim();
+  const prepared = await fetchThumbnailRawGeometry(cleanId);
+  sanitizeLoadedGroupGeometry(prepared, cleanId);
+
+  const ownedMaterials = new Map<number, THREE.MeshStandardMaterial>();
+  const linesToRemove: THREE.Object3D[] = [];
+
+  prepared.traverse((child) => {
+    if ((child as THREE.Mesh).isMesh) {
+      const mesh = child as THREE.Mesh;
+      const sourceMaterial = Array.isArray(mesh.material)
+        ? mesh.material[0]
+        : mesh.material;
+      const rawCode = Number(
+        sourceMaterial?.userData?.code ?? sourceMaterial?.userData?.sourceColorCode
+      );
+      const resolvedCode =
+        Number.isFinite(rawCode) && rawCode !== 16 && rawCode !== 24
+          ? rawCode
+          : colorCode;
+
+      mesh.material = getThumbnailMaterial(ownedMaterials, resolvedCode);
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+    } else if (
+      (child as THREE.LineSegments).isLineSegments ||
+      (child as THREE.Line).isLine
+    ) {
+      linesToRemove.push(child);
+    }
+  });
+
+  for (const line of linesToRemove) {
+    line.removeFromParent();
+  }
+
+  const group = new THREE.Group();
+  group.rotation.x = Math.PI;
+  group.scale.set(LDU_SCALE, LDU_SCALE, LDU_SCALE);
+  group.add(prepared);
+
+  return {
+    group,
+    dispose: () => {
+      for (const material of ownedMaterials.values()) material.dispose();
+    },
+  };
 }
 
 /**
@@ -796,7 +1077,7 @@ export async function loadUnifiedBrick(
   const cacheKey = `${cleanId}_${colorCode}_${engineMode}_${wireframe}`.toLowerCase();
 
   // 1. Reutilização instantânea de cache em memória
-  const cached = unifiedPartCache.get(cacheKey);
+  const cached = touchCacheEntry(unifiedPartCache, cacheKey);
   if (cached) {
     return cached.clone(true);
   }
@@ -817,6 +1098,7 @@ export async function loadUnifiedBrick(
       partDef.hasStuds
     );
     unifiedPartCache.set(cacheKey, finalized);
+    trimCache(unifiedPartCache, MAX_UNIFIED_PART_CACHE_ENTRIES, disposeGroupGeometries);
     return finalized.clone(true);
   }
 
@@ -834,6 +1116,7 @@ export async function loadUnifiedBrick(
       partDef.hasStuds
     );
     unifiedPartCache.set(cacheKey, finalized);
+    trimCache(unifiedPartCache, MAX_UNIFIED_PART_CACHE_ENTRIES, disposeGroupGeometries);
     return finalized.clone(true);
   } catch (error) {
     console.error(

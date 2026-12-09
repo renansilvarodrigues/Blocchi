@@ -3,13 +3,20 @@ import { Box, Palette, Sliders, ChevronRight, ChevronLeft } from 'lucide-react';
 import { PartsCatalog } from './PartsCatalog';
 import { ColorPalette } from './ColorPalette';
 import { SceneInspector } from './SceneInspector';
-import type { LegoPartDefinition, PlacedBrick, LDrawColor } from '../../types/lego';
+import type {
+  LegoPartDefinition,
+  PlacedBrick,
+  LDrawColor,
+  PartsCatalogUiState,
+} from '../../types/lego';
 
 interface RightSidebarProps {
   activeTab: 'parts' | 'colors' | 'inspector';
   onChangeTab: (tab: 'parts' | 'colors' | 'inspector') => void;
   onAddPart: (part: LegoPartDefinition) => void;
   placingPartId?: string | null;
+  catalogState: PartsCatalogUiState;
+  onCatalogStateChange: (patch: Partial<PartsCatalogUiState>) => void;
   activeColorCode: number;
   activeColorHex: string;
   onSelectColor: (color: LDrawColor) => void;
@@ -30,6 +37,8 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   onChangeTab,
   onAddPart,
   placingPartId = null,
+  catalogState,
+  onCatalogStateChange,
   activeColorCode,
   activeColorHex,
   onSelectColor,
@@ -143,35 +152,42 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
 
       {/* Conteúdo da Aba */}
       <div className="flex-1 overflow-hidden">
-        {activeTab === 'parts' && (
+        <div className={activeTab === 'parts' ? 'h-full overflow-hidden' : 'hidden'}>
           <PartsCatalog
             onAddPart={onAddPart}
             activeColorCode={activeColorCode}
             activeColorHex={activeColorHex}
             placingPartId={placingPartId}
+            catalogState={catalogState}
+            onCatalogStateChange={onCatalogStateChange}
+            isActive={activeTab === 'parts'}
           />
-        )}
+        </div>
         {activeTab === 'colors' && (
-          <ColorPalette
-            selectedColorCode={activeColorCode}
-            onSelectColor={onSelectColor}
-            hasSelection={Boolean(selectedBrickId || selectedBrickIds.length > 0)}
-          />
+          <div className="h-full overflow-hidden">
+            <ColorPalette
+              selectedColorCode={activeColorCode}
+              onSelectColor={onSelectColor}
+              hasSelection={Boolean(selectedBrickId || selectedBrickIds.length > 0)}
+            />
+          </div>
         )}
         {activeTab === 'inspector' && (
-          <SceneInspector
-            bricks={bricks}
-            selectedBrickId={selectedBrickId}
-            selectedBrickIds={selectedBrickIds}
-            onSelectBrick={onSelectBrick}
-            onSetPosition={onSetPosition}
-            onSetRotation={onSetRotation}
-            onRotateSelected={onRotateSelected}
-            onDuplicateSelected={onDuplicateSelected}
-            onDeleteSelected={onDeleteSelected}
-            onSnapToStuds={onSnapToStuds}
-            onSelectColor={onSelectColor}
-          />
+          <div className="h-full overflow-hidden">
+            <SceneInspector
+              bricks={bricks}
+              selectedBrickId={selectedBrickId}
+              selectedBrickIds={selectedBrickIds}
+              onSelectBrick={onSelectBrick}
+              onSetPosition={onSetPosition}
+              onSetRotation={onSetRotation}
+              onRotateSelected={onRotateSelected}
+              onDuplicateSelected={onDuplicateSelected}
+              onDeleteSelected={onDeleteSelected}
+              onSnapToStuds={onSnapToStuds}
+              onSelectColor={onSelectColor}
+            />
+          </div>
         )}
       </div>
     </aside>

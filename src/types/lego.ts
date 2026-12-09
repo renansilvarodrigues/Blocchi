@@ -207,6 +207,12 @@ export interface ActivePlacement {
   originalRotation?: [number, number, number];
 }
 
+export interface PartsCatalogUiState {
+  searchQuery: string;
+  selectedCategory: string;
+  scrollTop: number;
+}
+
 export interface ViewportSettings {
   showGrid: boolean;
   showAxes: boolean;
